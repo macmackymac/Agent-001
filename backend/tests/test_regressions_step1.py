@@ -357,3 +357,9 @@ def test_localhost_origin_is_allowed_only_in_development():
     )
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "bad_origin"
+
+def test_fastapi_telemetry_flags_are_explicitly_disabled(settings):
+    app = create_app(settings)
+    assert app._telemetry["tracing"] is False
+    assert app._telemetry["metrics"] is False
+    assert app._telemetry["logs"] is False
