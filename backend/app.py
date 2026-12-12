@@ -5,6 +5,7 @@ import secrets
 import string
 import time
 from collections import deque
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -14,7 +15,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Match
 
 from backend.errors import AppError, error_payload
+from backend.agent.loop import AgentDependencies, AgentMetrics
+from backend.llm.chain import LLMChain
 from backend.logging_utils import configure_logging, log_event, log_exception
+from backend.routes.chat import router as chat_router
 from backend.routes.auth import router as auth_router
 from backend.routes.meta import router as meta_router
 from backend.settings import Settings
@@ -32,6 +36,18 @@ def _error_response(status: int, code: str, message: str, request_id: str) -> JS
                         headers={"Cache-Control": "no-store", "X-Request-Id": request_id})
 
 
+def _iter_concrete_routes(routes):
+    """Unwrap FastAPI's included-router containers to their path-bearing routes."""
+    for route in routes:
+        path = getattr(route, "path", None)
+        if isinstance(path, str):
+            yield route
+            continue
+        original_router = getattr(route, "original_router", None)
+        if original_router is not None:
+            yield from _iter_concrete_routes(original_router.routes)
+
+
 class RequestGuardMiddleware:
     """Pure ASGI request ordering, bounded body buffering, and safe response logging."""
 
@@ -44,7 +60,11 @@ class RequestGuardMiddleware:
             await self.app(scope, receive, send)
             return
         request_id = _request_id()
-        scope.setdefault("state", {})["request_id"] = request_id
+        request_state = scope.setdefault("state", {})
+        request_state["request_id"] = request_id
+        scope_app = scope.get("app")
+        request_clock = getattr(getattr(scope_app, "state", None), "request_clock", time.monotonic)
+        request_state["request_started_at"] = request_clock()
         started = time.perf_counter()
         path = scope.get("path", "")
         route = "unmatched"
@@ -56,8 +76,13 @@ class RequestGuardMiddleware:
             if request_logged:
                 return
             request_logged = True
+            metrics = scope.get("state", {}).get("agent_metrics")
             log_event(self.logger, "request_complete", request_id=request_id, route=route,
-                      status=status_code, duration_ms=round((time.perf_counter() - started) * 1000))
+                      status=status_code, duration_ms=round((time.perf_counter() - started) * 1000),
+                      provider=getattr(metrics, "provider", None),
+                      model=getattr(metrics, "model", None),
+                      tool_names=getattr(metrics, "tool_names", None) or [],
+                      steps=getattr(metrics, "steps", 0))
 
         async def emit_error(status: int, code: str, message: str) -> None:
             nonlocal status_code
@@ -87,10 +112,10 @@ class RequestGuardMiddleware:
         try:
             # Resolve route and method before checking configuration or reading input.
             matched_route = None
-            for registered in scope["app"].router.routes:
+            for registered in _iter_concrete_routes(scope["app"].router.routes):
                 match, _ = registered.matches(scope)
                 if match is Match.FULL:
-                    matched_route = getattr(registered, "path", "unmatched")
+                    matched_route = registered.path
                     break
             if matched_route is None:
                 await emit_error(404, "not_found", "That route was not found.")
@@ -175,8 +200,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None,
                   telemetry={"tracing": False, "metrics": False, "logs": False})
     app.state.settings = settings or Settings.from_env()
+    app.state.request_clock = time.monotonic
+    app.state.agent_dependencies = AgentDependencies(
+        chain_factory=lambda: LLMChain(app.state.settings),
+        clock=lambda: app.state.request_clock(),
+        wall_clock=lambda: datetime.now(timezone.utc),
+    )
     app.include_router(meta_router)
     app.include_router(auth_router)
+    app.include_router(chat_router)
 
     @app.exception_handler(AppError)
     async def app_error_handler(request: Request, exc: AppError):
