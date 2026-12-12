@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 
 from fastapi import APIRouter, Request, Response
@@ -28,7 +29,13 @@ class LoginRequest(BaseModel):
 @router.post("/api/login")
 async def login(payload: LoginRequest, request: Request, response: Response):
     settings: Settings = request.app.state.settings
-    if not hmac.compare_digest(payload.password, settings.app_password):
+    password_digest = hashlib.sha256(
+        payload.password.encode("utf-8", "surrogatepass")
+    ).digest()
+    expected_digest = hashlib.sha256(
+        settings.app_password.encode("utf-8", "surrogatepass")
+    ).digest()
+    if not hmac.compare_digest(password_digest, expected_digest):
         await asyncio.sleep(WRONG_PASSWORD_DELAY_SECONDS)
         from backend.errors import AppError
 

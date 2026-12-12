@@ -7,6 +7,7 @@ from collections.abc import Callable
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Match
 
 from backend.errors import AppError, error_payload
@@ -134,6 +135,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(AppError)
     async def app_error_handler(request: Request, exc: AppError):
         return _json_error(request, exc.status_code, exc.code, exc.message)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def starlette_http_error_handler(
+        request: Request, exc: StarletteHTTPException
+    ):
+        mapping = {
+            400: (400, "invalid_request", "The request is invalid."),
+            404: (404, "not_found", "That route was not found."),
+            405: (404, "not_found", "That route was not found."),
+            413: (413, "too_large", "The request body is too large."),
+        }
+        status_code, code, message = mapping.get(
+            exc.status_code,
+            (500, "internal", "Something went wrong."),
+        )
+        return _json_error(request, status_code, code, message)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(
