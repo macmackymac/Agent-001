@@ -53,6 +53,8 @@ def fit_request(
     if messages[question_index].get("role") != "user":
         raise ValueError("question_index must identify the new user question.")
 
+    serialized_messages = [_serialize(message) for message in messages]
+    serialized_tools = _serialize(tools) if tools else None
     attempts = ((tools, 300, False), (None, 300, bool(tools)), (None, 0, bool(tools)))
     for candidate_tools, floor, omitted in attempts:
         try:
@@ -64,6 +66,8 @@ def fit_request(
                 reserve=reserve,
                 floor=floor,
                 tools_omitted=omitted,
+                serialized_messages=serialized_messages,
+                serialized_tools=serialized_tools if candidate_tools else None,
             )
         except QuestionTooLong:
             continue
@@ -81,14 +85,15 @@ def _fit_once(
     reserve: int,
     floor: int,
     tools_omitted: bool,
+    serialized_messages: list[str],
+    serialized_tools: str | None,
 ) -> BudgetResult:
     limit_units = 7 * (max_request_tokens - reserve)
     if limit_units < 0:
         raise QuestionTooLong("The request budget is smaller than its reserve.")
 
-    serialized = [_serialize(message) for message in messages]
+    serialized = serialized_messages
     message_units = [_text_units(item) for item in serialized]
-    serialized_tools = _serialize(tools) if tools else None
     tools_units = _text_units(serialized_tools) if serialized_tools is not None else 0
 
     system_indices = [

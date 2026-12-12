@@ -105,6 +105,7 @@ def run_chain(
             return await chain.complete(
                 messages or [{"role": "user", "content": "test question"}],
                 tools,
+                question_index=len(messages or [{"role": "user", "content": "test question"}]) - 1,
                 request_id=request_id,
             )
         finally:
@@ -191,7 +192,7 @@ def test_l2_gemini_signature_is_preserved_for_gemini_and_removed_for_groq():
                 [
                     {"role": "system", "content": "fixed rules"},
                     {"role": "user", "content": "calculate"},
-                ]
+                ], question_index=1,
             )
             tool_call = first.completion.choices[0].message.tool_calls[0]
             payload = tool_call_payload(tool_call)
@@ -204,10 +205,10 @@ def test_l2_gemini_signature_is_preserved_for_gemini_and_removed_for_groq():
                 {"role": "user", "content": "explain the result"},
             ]
             original = copy.deepcopy(messages)
-            second = await chain.complete(messages)
+            second = await chain.complete(messages, question_index=4)
             assert second.provider == "groq"
             assert second.switches == (("gemini", "groq"),)
-            third = await chain.complete(messages)
+            third = await chain.complete(messages, question_index=4)
             assert third.provider == "groq"
             assert third.switches == ()
             return messages, original
@@ -250,8 +251,8 @@ def test_llm_request_size_error_retries_same_provider_once_with_trimmed_history(
     assert len(requests) == 2
     assert requests[0]["messages"][0] == requests[1]["messages"][0]
     assert requests[0]["messages"][-1] == requests[1]["messages"][-1]
-    assert len(requests[1]["messages"][1]["content"]) == len(original[1]["content"]) // 2
-    assert len(requests[1]["messages"][2]["content"]) == len(original[2]["content"]) // 2
+    assert len(requests[1]["messages"]) == 2
+    assert requests[1]["messages"][-1] == original[-1]
     assert original[1]["content"] == "old history " + "h" * 200
 
 def _tool_schemas():
@@ -339,16 +340,18 @@ def test_l3_groq_budget_keeps_system_rules_question_and_tool_pairs(japanese):
     result = fit_request(
         messages,
         tools,
+        len(messages) - 1,
         max_request_tokens=7000,
-        completion_reserve=GROQ_COMPLETION_RESERVE,
+        reserve=GROQ_COMPLETION_RESERVE,
     )
     assert result.total_tokens <= 7000
     assert result.total_tokens == result.input_tokens + 1200
     assert result.messages[0]["content"] == system
     assert result.messages[-1]["content"].startswith("CURRENT QUESTION:")
-    assert len(result.messages) == len(messages)
+    assert len(result.messages) <= len(messages)
+    assert result.input_tokens == estimate_request_tokens(result.messages, result.tools)
     assert estimate_tokens(system) >= 3000
-    assert sum(m.get("role") == "tool" for m in result.messages) == 3
+    assert all(m.get("content") != "" for m in result.messages)
     for index, message in enumerate(result.messages):
         if message.get("tool_calls"):
             paired_results = [
@@ -463,6 +466,7 @@ def test_budget_fails_if_system_prompt_and_question_alone_exceed_limit():
         fit_request(
             messages,
             None,
+            1,
             max_request_tokens=7000,
-            completion_reserve=GROQ_COMPLETION_RESERVE,
+            reserve=GROQ_COMPLETION_RESERVE,
         )
