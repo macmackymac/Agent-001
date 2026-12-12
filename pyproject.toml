@@ -1,0 +1,25 @@
+[project]
+name = "appa-chatbot-backend"
+version = "2.0.0"
+description = "APPA Chatbot v2 FastAPI backend"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+  "fastapi",
+  "httpx",
+  "openai",
+  "cryptography",
+  "trafilatura",
+  "google-auth",
+  "google-auth-oauthlib",
+  "google-api-python-client",
+  "tzdata",
+]
+
+[dependency-groups]
+dev = [
+  "uvicorn",
+  "pytest",
+]
+
+[tool.vercel]
+entrypoint = "backend.app:app"
