@@ -5,9 +5,6 @@ import hmac
 import re
 import time
 
-from fastapi import Request
-
-from backend.errors import AppError
 from backend.settings import Settings
 
 SESSION_COOKIE = "appa_session"
@@ -66,9 +63,3 @@ def verify_session_cookie(
         return False
 
 
-async def require_session(request: Request) -> None:
-    settings: Settings = request.app.state.settings
-    if not verify_session_cookie(
-        settings, request.cookies.get(SESSION_COOKIE)
-    ):
-        raise AppError(401, "not_signed_in", "Please sign in to continue.")

@@ -1,184 +1,203 @@
 from __future__ import annotations
 
+import logging
 import secrets
 import string
-from collections.abc import Callable
+import time
+from collections import deque
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Match
 
 from backend.errors import AppError, error_payload
+from backend.logging_utils import configure_logging, log_event, log_exception
 from backend.routes.auth import router as auth_router
 from backend.routes.meta import router as meta_router
 from backend.settings import Settings
 
-PUBLIC_SESSION_PATHS = {
-    "/api/health",
-    "/api/session",
-    "/api/login",
-    "/api/logout",
-}
+PUBLIC_SESSION_PATHS = {"/api/health", "/api/session", "/api/login", "/api/logout"}
 MAX_REQUEST_BYTES = 256 * 1024
 
 
 def _request_id() -> str:
-    alphabet = string.ascii_lowercase + string.digits
-    suffix = "".join(secrets.choice(alphabet) for _ in range(6))
-    return f"r_{suffix}"
+    return "r_" + "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(6))
 
 
-def _json_error(
-    request: Request, status_code: int, code: str, message: str
-) -> JSONResponse:
-    request_id = getattr(request.state, "request_id", "r_unknown")
-    return JSONResponse(
-        status_code=status_code,
-        content=error_payload(code, message, request_id),
-        headers={
-            "Cache-Control": "no-store",
-            "X-Request-Id": request_id,
-        },
-    )
+def _error_response(status: int, code: str, message: str, request_id: str) -> JSONResponse:
+    return JSONResponse(status_code=status, content=error_payload(code, message, request_id),
+                        headers={"Cache-Control": "no-store", "X-Request-Id": request_id})
+
+
+class RequestGuardMiddleware:
+    """Pure ASGI request ordering, bounded body buffering, and safe response logging."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+        self.logger = logging.getLogger("backend.request")
+
+    async def __call__(self, scope: dict[str, Any], receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request_id = _request_id()
+        scope.setdefault("state", {})["request_id"] = request_id
+        started = time.perf_counter()
+        path = scope.get("path", "")
+        route = path
+        status_code = 500
+        request_logged = False
+
+        def log_request_end() -> None:
+            nonlocal request_logged
+            if request_logged:
+                return
+            request_logged = True
+            log_event(self.logger, "request_complete", request_id=request_id, route=route,
+                      status=status_code, duration_ms=round((time.perf_counter() - started) * 1000))
+
+        async def emit_error(status: int, code: str, message: str) -> None:
+            nonlocal status_code
+            status_code = status
+            response = _error_response(status, code, message, request_id)
+            await response(scope, receive, tracked_send)
+
+        response_started = False
+        response_finished = False
+
+        async def tracked_send(message):
+            nonlocal response_started, response_finished, status_code
+            if message["type"] == "http.response.start":
+                response_started = True
+                status_code = message["status"]
+                headers = list(message.get("headers", []))
+                headers = [(key, value) for key, value in headers
+                           if key.lower() not in {b"cache-control", b"x-request-id"}]
+                headers.extend([(b"cache-control", b"no-store"),
+                                (b"x-request-id", request_id.encode("ascii"))])
+                message = {**message, "headers": headers}
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                response_finished = True
+                log_request_end()
+
+        try:
+            # Resolve route and method before checking configuration or reading input.
+            route_match = False
+            for registered in scope["app"].router.routes:
+                match, _ = registered.matches(scope)
+                route_match |= match is Match.FULL
+            if not route_match:
+                await emit_error(404, "not_found", "That route was not found.")
+                return
+
+            settings: Settings = scope["app"].state.settings
+            if path != "/api/health" and settings.configuration_problems():
+                await emit_error(503, "not_configured", "The application is not configured.")
+                return
+
+            headers = {key.decode("latin1").lower(): value.decode("latin1")
+                       for key, value in scope.get("headers", [])}
+            if scope.get("method") == "POST":
+                allowed = {settings.app_base_url}
+                if settings.app_env == "development":
+                    allowed.add("http://localhost:5173")
+                if headers.get("origin") not in allowed:
+                    await emit_error(403, "bad_origin", "This request came from an unapproved origin.")
+                    return
+
+            if path not in PUBLIC_SESSION_PATHS:
+                from backend.security import SESSION_COOKIE, verify_session_cookie
+                cookie_header = headers.get("cookie", "")
+                cookies = {}
+                for pair in cookie_header.split(";"):
+                    key, sep, value = pair.strip().partition("=")
+                    if sep:
+                        cookies[key] = value
+                if not verify_session_cookie(settings, cookies.get(SESSION_COOKIE)):
+                    await emit_error(401, "not_signed_in", "Please sign in to continue.")
+                    return
+
+            try:
+                declared = int(headers.get("content-length", "0"))
+            except ValueError:
+                declared = 0
+            if declared > MAX_REQUEST_BYTES:
+                await emit_error(413, "too_large", "The request body is too large.")
+                return
+
+            body_events = []
+            body_size = 0
+            while True:
+                event = await receive()
+                body_events.append(event)
+                if event["type"] == "http.disconnect":
+                    break
+                if event["type"] == "http.request":
+                    body_size += len(event.get("body", b""))
+                    if body_size > MAX_REQUEST_BYTES:
+                        await emit_error(413, "too_large", "The request body is too large.")
+                        return
+                    if not event.get("more_body", False):
+                        break
+
+            replay = deque(body_events)
+
+            async def replay_receive():
+                if replay:
+                    return replay.popleft()
+                return await receive()
+
+            await self.app(scope, replay_receive, tracked_send)
+        except Exception as exc:
+            log_exception(self.logger, exc, request_id=request_id,
+                          event="exception", level=logging.ERROR, route=route, status=status_code)
+            if not response_started:
+                await emit_error(500, "internal", "Something went wrong.")
+            # Once streaming began, stop safely without propagating the failure.
+            if response_started and not response_finished:
+                log_request_end()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
-    app = FastAPI(
-        docs_url=None,
-        redoc_url=None,
-        openapi_url=None,
-        telemetry={"tracing": False, "metrics": False, "logs": False},
-    )
+    configure_logging()
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None,
+                  telemetry={"tracing": False, "metrics": False, "logs": False})
     app.state.settings = settings or Settings.from_env()
     app.include_router(meta_router)
     app.include_router(auth_router)
 
-    @app.middleware("http")
-    async def request_guard(request: Request, call_next: Callable):
-        request.state.request_id = _request_id()
-
-        # Distinguish an unknown path or unsupported method before configuration.
-        full_match = False
-        for route in app.router.routes:
-            match, _ = route.matches(request.scope)
-            full_match |= match is Match.FULL
-        if not full_match:
-            return _json_error(
-                request, 404, "not_found", "That route was not found."
-            )
-
-        if request.url.path != "/api/health":
-            problems = app.state.settings.configuration_problems()
-            if problems:
-                return _json_error(
-                    request,
-                    503,
-                    "not_configured",
-                    "The application is not configured.",
-                )
-
-        if request.method == "POST":
-            origin = request.headers.get("origin")
-            allowed_origins = {app.state.settings.app_base_url}
-            if app.state.settings.app_env == "development":
-                allowed_origins.add("http://localhost:5173")
-            if origin not in allowed_origins:
-                return _json_error(
-                    request,
-                    403,
-                    "bad_origin",
-                    "This request came from an unapproved origin.",
-                )
-
-        if request.url.path not in PUBLIC_SESSION_PATHS:
-            from backend.security import SESSION_COOKIE, verify_session_cookie
-
-            if not verify_session_cookie(
-                app.state.settings, request.cookies.get(SESSION_COOKIE)
-            ):
-                return _json_error(
-                    request,
-                    401,
-                    "not_signed_in",
-                    "Please sign in to continue.",
-                )
-
-        content_length = request.headers.get("content-length")
-        if content_length:
-            try:
-                too_large = int(content_length) > MAX_REQUEST_BYTES
-            except ValueError:
-                too_large = False
-            if too_large:
-                return _json_error(
-                    request, 413, "too_large", "The request body is too large."
-                )
-        body = await request.body()
-        if len(body) > MAX_REQUEST_BYTES:
-            return _json_error(
-                request, 413, "too_large", "The request body is too large."
-            )
-
-        try:
-            response = await call_next(request)
-        except Exception:
-            # Avoid Starlette's default traceback logging, which could include
-            # secrets or user content from an unexpected exception.
-            response = _json_error(
-                request, 500, "internal", "Something went wrong."
-            )
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Request-Id"] = request.state.request_id
-        return response
-
     @app.exception_handler(AppError)
     async def app_error_handler(request: Request, exc: AppError):
-        return _json_error(request, exc.status_code, exc.code, exc.message)
+        return _error_response(exc.status_code, exc.code, exc.message,
+                               getattr(request.state, "request_id", "r_unknown"))
 
     @app.exception_handler(StarletteHTTPException)
-    async def starlette_http_error_handler(
-        request: Request, exc: StarletteHTTPException
-    ):
+    async def starlette_http_error_handler(request: Request, exc: StarletteHTTPException):
         mapping = {
             400: (400, "invalid_request", "The request is invalid."),
             404: (404, "not_found", "That route was not found."),
             405: (404, "not_found", "That route was not found."),
             413: (413, "too_large", "The request body is too large."),
         }
-        status_code, code, message = mapping.get(
-            exc.status_code,
-            (500, "internal", "Something went wrong."),
-        )
-        return _json_error(request, status_code, code, message)
+        status, code, message = mapping.get(exc.status_code, (500, "internal", "Something went wrong."))
+        return _error_response(status, code, message, getattr(request.state, "request_id", "r_unknown"))
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error_handler(
-        request: Request, exc: RequestValidationError
-    ):
-        return _json_error(
-            request,
-            400,
-            "invalid_request",
-            "The request is missing a field or contains an invalid field.",
-        )
+    async def validation_error_handler(request: Request, exc: RequestValidationError):
+        return _error_response(400, "invalid_request",
+                               "The request is missing a field or contains an invalid field.",
+                               getattr(request.state, "request_id", "r_unknown"))
 
     @app.exception_handler(Exception)
     async def unexpected_error_handler(request: Request, exc: Exception):
-        return _json_error(
-            request, 500, "internal", "Something went wrong."
-        )
+        return _error_response(500, "internal", "Something went wrong.",
+                               getattr(request.state, "request_id", "r_unknown"))
 
-    @app.middleware("http")
-    async def response_headers(request: Request, call_next: Callable):
-        response: Response = await call_next(request)
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Request-Id"] = getattr(
-            request.state, "request_id", "r_unknown"
-        )
-        return response
-
+    app.add_middleware(RequestGuardMiddleware)
     return app
 
 
