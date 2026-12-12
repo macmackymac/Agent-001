@@ -165,6 +165,7 @@ def test_longest_real_persona_questions_fit_whole_only_after_tools_are_omitted(
     result = fit_long_case(question, japanese_pages=japanese_pages)
     assert len(question) == low
     assert low <= QUESTION_LIMIT
+    assert low >= (1800 if japanese_pages else 6500)
     if low < QUESTION_LIMIT:
         too_long = question + question_unit[:1]
         with pytest.raises(QuestionTooLong):
@@ -298,5 +299,32 @@ def test_json_estimator_counts_escaping_and_unicode_exactly():
     )
     expected_units = sum(2 if ord(character) <= 127 else 7 for character in expected_json)
     assert estimate_request_tokens(messages) == (expected_units + 6) // 7
+
+
+def test_retry_halves_long_tool_results_but_preserves_short_and_tiny_results():
+    from backend.agent.budget import halve_context_for_retry
+
+    short_result = "42"
+    date_result = "2026-12-13 Sunday"
+    long_result = "L" * 1200
+    messages = [
+        {"role": "system", "content": "fixed"},
+        {"role": "user", "content": "question"},
+        {"role": "tool", "tool_call_id": "short", "content": short_result},
+        {"role": "tool", "tool_call_id": "date", "content": date_result},
+        {"role": "tool", "tool_call_id": "long", "content": long_result},
+    ]
+    for index in range(20):
+        messages.append({"role": "tool", "tool_call_id": f"tiny-{index}", "content": "x" * (index + 1)})
+
+    retried, question_index = halve_context_for_retry(messages, 1)
+    assert question_index == 1
+    by_id = {message.get("tool_call_id"): message.get("content") for message in retried if message.get("role") == "tool"}
+    assert by_id["short"] == short_result
+    assert by_id["date"] == date_result
+    assert by_id["long"].endswith(CUT_MARKER)
+    assert len(by_id["long"]) == len(long_result) // 2
+    assert len(by_id["long"]) <= len(long_result)
+    assert all(by_id[f"tiny-{index}"] == "x" * (index + 1) for index in range(20))
     assert estimate_tokens("abcdefg") == 2
     assert estimate_tokens("東京") == 2

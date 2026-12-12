@@ -47,7 +47,7 @@ class RequestGuardMiddleware:
         scope.setdefault("state", {})["request_id"] = request_id
         started = time.perf_counter()
         path = scope.get("path", "")
-        route = path
+        route = "unmatched"
         status_code = 500
         request_logged = False
 
@@ -86,21 +86,29 @@ class RequestGuardMiddleware:
 
         try:
             # Resolve route and method before checking configuration or reading input.
-            route_match = False
+            matched_route = None
             for registered in scope["app"].router.routes:
                 match, _ = registered.matches(scope)
-                route_match |= match is Match.FULL
-            if not route_match:
+                if match is Match.FULL:
+                    matched_route = getattr(registered, "path", "unmatched")
+                    break
+            if matched_route is None:
                 await emit_error(404, "not_found", "That route was not found.")
                 return
+            route = matched_route
 
             settings: Settings = scope["app"].state.settings
             if path != "/api/health" and settings.configuration_problems():
                 await emit_error(503, "not_configured", "The application is not configured.")
                 return
 
+            raw_headers = scope.get("headers", [])
             headers = {key.decode("latin1").lower(): value.decode("latin1")
-                       for key, value in scope.get("headers", [])}
+                       for key, value in raw_headers}
+            cookie_headers = [value.decode("latin1") for key, value in raw_headers
+                              if key.lower() == b"cookie"]
+            if cookie_headers:
+                headers["cookie"] = "; ".join(cookie_headers)
             if scope.get("method") == "POST":
                 allowed = {settings.app_base_url}
                 if settings.app_env == "development":
@@ -158,8 +166,8 @@ class RequestGuardMiddleware:
             if not response_started:
                 await emit_error(500, "internal", "Something went wrong.")
             # Once streaming began, stop safely without propagating the failure.
-            if response_started and not response_finished:
-                log_request_end()
+        finally:
+            log_request_end()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:

@@ -31,11 +31,6 @@ def configure_logging() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
-def configure_library_logging() -> None:
-    for name in QUIET_LIBRARY_LOGGERS:
-        logging.getLogger(name).setLevel(logging.WARNING)
-
-
 def log_event(logger: logging.Logger, event: str, *, level: int = logging.INFO, **fields: Any) -> None:
     if event not in APPROVED_EVENTS or set(fields) - APPROVED_FIELDS:
         raise ValueError("Unapproved log event or fields.")

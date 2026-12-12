@@ -23,10 +23,6 @@ class QuestionTooLong(ValueError):
     pass
 
 
-# Kept as an alias for the step 2 chain while it adopts QuestionTooLong.
-BudgetExceeded = QuestionTooLong
-
-
 def estimate_tokens(value: str) -> int:
     return math.ceil(_text_units(value) / 7)
 
@@ -327,26 +323,14 @@ def halve_context_for_retry(
         message = messages[index]
         if index > question_index and message.get("role") == "tool":
             content = message.get("content")
-            if isinstance(content, str):
+            if isinstance(content, str) and len(content) > 300:
                 source = content.removesuffix(CUT_MARKER)
-                output_length = max(len(CUT_MARKER), len(content) // 2)
-                prefix_length = max(0, output_length - len(CUT_MARKER))
-                message = dict(message)
-                message["content"] = source[:prefix_length] + CUT_MARKER
+                target_length = len(content) // 2
+                prefix_length = max(0, target_length - len(CUT_MARKER))
+                shortened = source[:prefix_length] + CUT_MARKER
+                if len(shortened) <= len(content):
+                    message = dict(message)
+                    message["content"] = shortened
         output.append(message)
     return output, new_question_index
-
-
-def sanitize_messages_for_groq(
-    messages: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    cleaned = copy.deepcopy(messages)
-    for message in cleaned:
-        tool_calls = message.get("tool_calls")
-        if isinstance(tool_calls, list):
-            message["tool_calls"] = [
-                {key: value for key, value in call.items() if key != "extra_content"}
-                for call in tool_calls
-            ]
-    return cleaned
 

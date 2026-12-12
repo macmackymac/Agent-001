@@ -7,7 +7,7 @@ import httpx2
 import pytest
 
 from backend.agent.budget import (
-    BudgetExceeded,
+    QuestionTooLong,
     estimate_request_tokens,
     estimate_tokens,
     fit_request,
@@ -16,7 +16,7 @@ from backend.errors import AppError
 from backend.llm.base import tool_call_payload
 from backend.llm.chain import GROQ_COMPLETION_RESERVE, LLMChain
 from backend.logging_utils import (
-    configure_library_logging,
+    configure_logging,
     log_event,
     log_exception,
 )
@@ -83,6 +83,7 @@ def run_chain(
     tools=None,
     *,
     request_id="r_abc123",
+    logger=None,
 ):
     async def run():
         http_clients = {}
@@ -100,7 +101,7 @@ def run_chain(
                     or (lambda request: completion_response(request))
                 )
             )
-        chain = LLMChain(settings, http_clients=http_clients)
+        chain = LLMChain(settings, http_clients=http_clients, logger=logger)
         try:
             return await chain.complete(
                 messages or [{"role": "user", "content": "test question"}],
@@ -400,23 +401,35 @@ def test_l4_no_keys_returns_not_configured():
     assert error.value.code == "not_configured"
 
 
-def test_l4_all_providers_failing_returns_safe_llm_unavailable(caplog):
+def test_l4_all_providers_failing_returns_safe_llm_unavailable():
+    import io
+    from backend.logging_utils import PrivacyFormatter
+
     def fail(request):
         return status_response(request, 500)
 
-    with pytest.raises(AppError) as error:
-        run_chain(
-            llm_settings(),
-            fail,
-            fail,
-            request_id="r_saf123",
-        )
+    output = io.StringIO()
+    handler = logging.StreamHandler(output)
+    handler.setFormatter(PrivacyFormatter())
+    logger = logging.getLogger("backend.llm.chain")
+    logger.addHandler(handler)
+    try:
+        with pytest.raises(AppError) as error:
+            run_chain(
+                llm_settings(), fail, fail, request_id="r_saf123", logger=logger
+            )
+    finally:
+        logger.removeHandler(handler)
     assert error.value.status_code == 503
     assert error.value.code == "llm_unavailable"
     assert error.value.message == "The AI services are busy. Try again in a minute."
-    assert "made-up-gemini-key-for-tests" not in caplog.text
-    assert "made-up-groq-key-for-tests" not in caplog.text
-    assert "fake provider private response text" not in caplog.text
+    printed = output.getvalue()
+    assert "r_saf123" in printed
+    assert "gemini" in printed and "groq" in printed
+    assert "500" in printed and "server" in printed
+    assert "made-up-gemini-key-for-tests" not in printed
+    assert "made-up-groq-key-for-tests" not in printed
+    assert "fake provider private response text" not in printed
 
 
 def test_logging_whitelist_redacts_exceptions_and_quiets_client_libraries(caplog):
@@ -452,7 +465,9 @@ def test_logging_whitelist_redacts_exceptions_and_quiets_client_libraries(caplog
     with pytest.raises(ValueError):
         log_event(logger, "provider_failure", message="must reject arbitrary content")
 
-    configure_library_logging()
+    for name in ("openai", "httpx", "httpx2"):
+        logging.getLogger(name).setLevel(logging.INFO)
+    configure_logging()
     for name in ("openai", "httpx", "httpx2"):
         assert logging.getLogger(name).level >= logging.WARNING
 
@@ -462,7 +477,7 @@ def test_budget_fails_if_system_prompt_and_question_alone_exceed_limit():
         {"role": "system", "content": "S" * 30_000},
         {"role": "user", "content": "Q" * 30_000},
     ]
-    with pytest.raises(BudgetExceeded):
+    with pytest.raises(QuestionTooLong):
         fit_request(
             messages,
             None,

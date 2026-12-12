@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -76,9 +77,10 @@ class LLMChain:
     def fail_over(self) -> tuple[str, str] | None:
         if self.active_index + 1 >= len(self.providers):
             return None
+        previous = self.providers[self.active_index].name
         self.active_index += 1
         provider = self.providers[self.active_index]
-        return provider.name, provider.model
+        return previous, provider.name
 
     async def call(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
                    *, question_index: int, timeout: float, request_id: str) -> LLMResult:
@@ -98,8 +100,12 @@ class LLMChain:
                     if error.kind != "bad_request" or error.status not in {400, 413}:
                         raise
                     reduced, retry_question_index = halve_context_for_retry(sent_messages, sent_question_index)
-                    retry_prepared = self._prepare(provider, reduced, sent_tools, retry_question_index,
-                                                   tools_omitted=omitted)
+                    try:
+                        retry_prepared = self._prepare(provider, reduced, sent_tools, retry_question_index,
+                                                       tools_omitted=omitted)
+                    except QuestionTooLong:
+                        raise ProviderError("too_long", provider.name, provider.model,
+                                            error.status) from None
                     sent_messages, sent_tools, omitted, input_tokens, total_tokens, sent_question_index = retry_prepared
                     completion = await self._network_call(provider, sent_messages, sent_tools)
         except TimeoutError:
@@ -130,12 +136,14 @@ class LLMChain:
                 log_exception(self.logger, exc, request_id=request_id, event="provider_exception",
                                level=logging.WARNING, provider=exc.provider, model=exc.model,
                                status=exc.status, error_code=exc.kind)
-                if self.fail_over() is None:
+                switch = self.fail_over()
+                if switch is None:
                     if exc.kind == "too_long":
                         raise AppError(503, "llm_unavailable", BACKUP_TOO_LONG_MESSAGE) from None
                     raise AppError(503, "llm_unavailable", "The AI services are busy. Try again in a minute.") from None
+                _, next_provider_name = switch
                 next_provider = self.providers[self.active_index]
-                switches.append((provider.name, next_provider.name))
+                switches.append(switch)
                 log_event(self.logger, "provider_switch", request_id=request_id,
                           provider=next_provider.name, model=next_provider.model,
                           status=exc.status, error_code=exc.kind)
@@ -155,11 +163,13 @@ class LLMChain:
             header = exc.response.headers.get("retry-after")
             try:
                 retry_after = float(header) if header is not None else None
-                if retry_after is not None and retry_after < 0:
+                if retry_after is not None and (retry_after < 0 or not math.isfinite(retry_after)):
                     retry_after = None
             except (TypeError, ValueError):
                 retry_after = None
             raise ProviderError(kind, provider.name, provider.model, status, retry_after) from None
+        except openai.APITimeoutError:
+            raise ProviderError("timeout", provider.name, provider.model) from None
         except openai.OpenAIError as exc:
             status = getattr(exc, "status_code", None)
             kind = "connection" if isinstance(exc, openai.APIConnectionError) else "bad_response"

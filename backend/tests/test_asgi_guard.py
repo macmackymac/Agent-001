@@ -89,6 +89,71 @@ def test_buffered_body_replays_then_disconnect_reaches_route(settings):
     assert sent[0]["status"] == 200
 
 
+def test_cookie_session_is_read_across_multiple_cookie_headers(settings):
+    app = create_app(settings)
+
+    async def route():
+        return {"ok": True}
+
+    app.add_api_route("/api/probe", route, methods=["POST"])
+    headers = _headers(settings) + [(b"cookie", b"unrelated=value")]
+    sent = _runner(app, _scope(app, headers=headers), [])
+    assert sent[0]["status"] == 200
+
+
+def test_logs_route_template_and_hides_unmatched_path(settings):
+    app = create_app(settings)
+    app.add_api_route("/api/items/{item_id}", lambda item_id: {"id": item_id}, methods=["POST"])
+    records = []
+    logger = logging.getLogger("backend.request")
+
+    class RecordHandler(logging.Handler):
+        def emit(self, record):
+            records.append(record.appa_fields["route"])
+
+    handler = RecordHandler()
+    logger.addHandler(handler)
+    try:
+        _runner(app, _scope(app, path="/api/items/secret-123", headers=_headers(settings)), [])
+        _runner(app, _scope(app, path="/private/path", headers=_headers(settings)), [])
+    finally:
+        logger.removeHandler(handler)
+    assert records == ["/api/items/{item_id}", "unmatched"]
+
+
+def test_cancellation_mid_stream_logs_exactly_once(settings):
+    app = create_app(settings)
+
+    async def route():
+        async def stream():
+            yield b"first chunk"
+            await asyncio.sleep(1)
+        return StreamingResponse(stream())
+
+    app.add_api_route("/api/probe", route, methods=["POST"])
+    records = []
+    logger = logging.getLogger("backend.request")
+
+    class RecordHandler(logging.Handler):
+        def emit(self, record):
+            if record.getMessage() == "request_complete":
+                records.append(record.appa_fields)
+
+    handler = RecordHandler()
+    logger.addHandler(handler)
+    try:
+        def cancel_on_chunk(message):
+            if message["type"] == "http.response.body" and message.get("more_body"):
+                raise asyncio.CancelledError()
+        try:
+            _runner(app, _scope(app, headers=_headers(settings)), [], send_hook=cancel_on_chunk)
+        except asyncio.CancelledError:
+            pass
+    finally:
+        logger.removeHandler(handler)
+    assert len(records) == 1
+
+
 def test_error_after_response_start_is_safely_logged_and_not_rethrown(settings):
     app = create_app(settings)
 
