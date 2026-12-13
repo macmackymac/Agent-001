@@ -8,6 +8,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 from backend.agent.personas import Persona
 from backend.agent.prompts import build_system_prompt
@@ -33,6 +34,31 @@ CLOSING_INSTRUCTION = (
     "Stop using tools now. Answer with the information you already have, "
     "and state plainly what you could not find out."
 )
+
+
+def _tool_event_label(name: str, arguments: Any) -> str:
+    fixed = {
+        "calculate": "Calculating",
+        "get_current_time": "Getting current time",
+        "search_web": "Searching the web",
+        "read_page": "Reading page",
+    }
+    if name == "search_web" and isinstance(arguments, dict):
+        query = arguments.get("query")
+        max_results = arguments.get("max_results", 5)
+        if (set(arguments) <= {"query", "max_results"} and isinstance(query, str)
+                and 1 <= len(query) <= 300 and query.strip()
+                and type(max_results) is int and 1 <= max_results <= 8):
+            return ("Searching: " + " ".join(query.split()))[:100]
+    if name == "read_page" and isinstance(arguments, dict):
+        address = arguments.get("url")
+        if set(arguments) == {"url"} and isinstance(address, str) and 1 <= len(address) <= 2000:
+            normalized = canonical_url(address)
+            if normalized:
+                host = urlsplit(normalized).hostname
+                if host:
+                    return "Reading " + host
+    return fixed.get(name, "Using tool")
 
 
 @dataclass(frozen=True, slots=True)
@@ -524,12 +550,7 @@ async def run_agent(
                     parsed_args = None
                     cache_key = ""
                     payload["function"]["arguments"] = "{}"
-                event_label = {
-                    "calculate": "Calculating",
-                    "get_current_time": "Getting current time",
-                    "search_web": "Searching the web",
-                    "read_page": "Reading page",
-                }.get(name, "Using tool")
+                event_label = _tool_event_label(name, parsed_args)
                 await safe_emit("tool", {"id": call_id, "name": name, "state": "running",
                                           "label": event_label})
                 if cache_key and cache_key in cache:
@@ -603,7 +624,7 @@ async def run_agent(
                         cache[cache_key] = (tool_content, outcome_failed)
                     await safe_emit("tool", {"id": call_id, "name": name,
                                               "state": "failed" if outcome_failed else "done",
-                                              "label": outcome.label or "Using tool"})
+                                              "label": event_label})
                 assistant_calls.append(payload)
                 tool_results.append({"role": "tool", "tool_call_id": call_id, "content": tool_content})
             messages.append({"role": "assistant", "content": None, "tool_calls": assistant_calls})
