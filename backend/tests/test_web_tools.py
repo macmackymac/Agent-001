@@ -4,8 +4,10 @@ import asyncio
 import datetime as dt
 import gzip
 import json
+import ssl
 from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 import httpx2
 import pytest
@@ -15,6 +17,7 @@ from backend.agent.loop import AgentDependencies
 from backend.app import create_app
 from backend.llm.chain import LLMChain
 from backend.security import SESSION_COOKIE, create_session_cookie
+from backend.logging_utils import PrivacyFormatter
 from backend.tools.context import ToolContext
 from backend.tools.read_page import (
     PAGE_MAX_BYTES,
@@ -23,6 +26,7 @@ from backend.tools.read_page import (
     read_page,
     user_urls,
 )
+from backend.tools.registry import execute_tool
 from backend.tools.search import GROQ_SEARCH_URL, search_web
 
 
@@ -204,8 +208,52 @@ def test_read_page_connects_to_checked_ip_with_original_host_and_sni():
                            page_transport_factory=factory)
     outcome = asyncio.run(read_page("https://example.test/article", context))
     assert outcome.failed is False
-    assert observed == [("93.184.216.34", "example.test", b"example.test")]
+    assert observed == [("93.184.216.34", "example.test", "example.test")]
     assert outcome.sources == [{"title": "example.test", "url": "https://example.test/article", "read": True}]
+
+
+def test_pinned_transport_gives_the_real_connection_code_a_text_host_name():
+    seen = {}
+
+    class Stream(httpcore.AsyncMockStream):
+        async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            seen["tls"] = (server_hostname, ssl_context.check_hostname, ssl_context.verify_mode)
+            return self
+
+        async def write(self, buffer, timeout=None):
+            seen["sent"] = seen.get("sent", b"") + buffer
+
+    class Network(httpcore.AsyncMockBackend):
+        async def connect_tcp(self, host, port, **options):
+            seen["address"] = (host, port)
+            return Stream([b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"])
+
+    async def get():
+        inner = httpx.AsyncHTTPTransport()
+        inner._pool._network_backend = Network([])
+        async with httpx.AsyncClient(transport=PinnedTransport("93.184.216.34", inner=inner)) as client:
+            return await client.get("https://b\u00fccher.example.test/")
+
+    assert asyncio.run(get()).text == "ok"
+    assert seen["address"] == ("93.184.216.34", 443)
+    assert seen["tls"] == ("xn--bcher-kva.example.test", True, ssl.CERT_REQUIRED)
+    assert b"\r\nhost: xn--bcher-kva.example.test\r\n" in seen["sent"].lower()
+
+
+def test_unexpected_tool_error_is_logged_without_the_address(caplog):
+    def broken_resolver(host):
+        raise AttributeError("private-detail")
+
+    address = "https://example.test/private-path?q=private-query"
+    with caplog.at_level("WARNING", logger="backend.tools.registry"):
+        outcome = asyncio.run(execute_tool(
+            "read_page", json.dumps({"url": address}), default_timezone="UTC", now=fixed_now(),
+            context=tool_context([address], dns_resolver=broken_resolver)))
+    assert outcome.failed and outcome.content == "TOOL_ERROR: tool failed."
+    [record] = caplog.records
+    assert record.appa_fields["exception_class"] == "AttributeError"
+    assert record.appa_fields["request_id"] == "r_web123"
+    assert "private" not in PrivacyFormatter().format(record)
 
 
 def test_read_page_rejects_any_private_answer_and_dns_rebinding_on_redirect():

@@ -4,9 +4,11 @@ import asyncio
 import datetime as dt
 import inspect
 import json
+import logging
 from typing import Any, Callable
 from zoneinfo import available_timezones
 
+from backend.logging_utils import log_exception
 from backend.tools.basic import TOOL_ERROR, ToolOutcome, calculate, get_current_time
 from backend.tools.context import ToolContext
 from backend.tools.read_page import read_page
@@ -234,7 +236,10 @@ async def execute_tool(
         value = await asyncio.wait_for(run(), timeout=min(TOOL_TIMEOUT_SECONDS, max(0.0, timeout)))
     except TimeoutError:
         return ToolOutcome(f"{TOOL_ERROR} tool timed out.", failed=True, counts_as_failure=True, label=label)
-    except Exception:
+    except Exception as exc:
+        if context is not None:
+            log_exception(logging.getLogger("backend.tools.registry"), exc, request_id=context.request_id,
+                          level=logging.WARNING, error_code="tool_failure")
         return ToolOutcome(f"{TOOL_ERROR} tool failed.", failed=True, counts_as_failure=True, label=label)
     if isinstance(value, ToolOutcome):
         return value

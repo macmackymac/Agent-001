@@ -112,7 +112,7 @@ class PinnedTransport(httpx.AsyncBaseTransport):
         self.inner = inner or httpx.AsyncHTTPTransport(retries=0)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        original_host = request.url.host
+        original_host = request.url.raw_host.decode("ascii")
         original_port = request.url.port
         scheme = request.url.scheme
         port = original_port or (443 if scheme == "https" else 80)
@@ -126,7 +126,7 @@ class PinnedTransport(httpx.AsyncBaseTransport):
         headers["host"] = host_header
         extensions = dict(request.extensions)
         if scheme == "https":
-            extensions["sni_hostname"] = original_host.encode("idna")
+            extensions["sni_hostname"] = original_host
         content = None if request.method in {"GET", "HEAD"} else request.read()
         pinned = httpx.Request(request.method, pinned_url, headers=headers,
                                content=content, extensions=extensions)
