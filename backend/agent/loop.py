@@ -211,7 +211,6 @@ async def run_agent(
         return timeout
 
     def available_tool_schemas(provider: str) -> list[dict[str, Any]]:
-        nonlocal incomplete
         enabled = set(TOOL_NAMES) - disabled
         required_scopes = {
             "read_recent_emails": "https://www.googleapis.com/auth/gmail.readonly",
@@ -229,7 +228,6 @@ async def run_agent(
             minimum = 165 if provider == "groq" else 110
             if remaining() < minimum:
                 enabled.discard("search_web")
-                incomplete = True
                 return schemas_for(enabled)
         return schemas_for(enabled)
 
@@ -277,12 +275,20 @@ async def run_agent(
         return True
 
     async def execute_tool_call(name: str, arguments_text: str, provider: str):
-        nonlocal waits, incomplete, google_used
+        nonlocal waits, incomplete, google_used, force_final
         minimum = 165 if provider == "groq" else 110
 
         async def run_once():
+            available = remaining() - FINAL_RESERVE_SECONDS
+            if available <= 0:
+                incomplete = True
+                force_final = True
+                from backend.tools.basic import ToolOutcome
+                return ToolOutcome("TOOL_ERROR: tool skipped to preserve time for a final answer.",
+                                   failed=True, counts_as_failure=False, label="Time limit reached")
             if name == "search_web" and streamed and remaining() < minimum:
                 incomplete = True
+                force_final = True
                 from backend.tools.basic import ToolOutcome
                 return ToolOutcome("TOOL_ERROR: search skipped because there isn't enough time left.",
                                    failed=True, counts_as_failure=False, label="Searching the web")
@@ -293,13 +299,15 @@ async def run_agent(
                 now=dependencies.wall_clock(),
                 executor=dependencies.tool_executor,
                 context=tool_context,
+                timeout=min(MAX_TOOL_SECONDS, available),
             )
 
         outcome = await run_once()
         while name == "search_web" and outcome.retry_after is not None:
             retry_after = outcome.retry_after
             if (not streamed or retry_after > GROQ_MAX_WAIT_SECONDS or waits >= 2
-                    or remaining() - retry_after < minimum):
+                    or remaining() - retry_after < minimum
+                    or remaining() - retry_after < FINAL_RESERVE_SECONDS):
                 from backend.tools.basic import ToolOutcome
                 return ToolOutcome("TOOL_ERROR: web search has reached its limit for now.",
                                    failed=True, counts_as_failure=True, label="Searching the web")
@@ -319,7 +327,6 @@ async def run_agent(
             if streamed and not final and call_tools and any(
                     item.get("function", {}).get("name") == "search_web" for item in call_tools):
                 if remaining() < (165 if current[0] == "groq" else 110):
-                    incomplete = True
                     call_tools = [item for item in call_tools
                                   if item.get("function", {}).get("name") != "search_web"]
                     if not call_tools:
@@ -330,10 +337,6 @@ async def run_agent(
                 for item in (call_tools or [])
                 if isinstance(item, dict) and isinstance(item.get("function"), dict)
             }
-            if streamed and current[0] == "groq" and offers_tools and not final:
-                if remaining() < 165:
-                    incomplete = True
-                    raise _GoFinal(incomplete=True)
             timeout = timeout_for_call(final=final)
             if timeout <= 0:
                 if not final:
@@ -358,10 +361,15 @@ async def run_agent(
             except ProviderError as error:
                 current_name = chain.current[0] if chain.current else error.provider
                 if current_name == "groq" and error.kind == "rate_limited":
+                    if error.retry_after is None or error.retry_after > GROQ_MAX_WAIT_SECONDS:
+                        switch = await record_failure(error)
+                        if switch is None:
+                            raise AppError(503, "llm_unavailable", "The AI services are busy. Try again in a minute.") from None
+                        raise _ProviderSwitched()
                     if await maybe_wait(error, final=final, offers_tools=offers_tools):
                         continue
-                    if offers_tools and not final:
-                        raise _GoFinal(incomplete=remaining() < 165)
+                    if not final:
+                        raise _GoFinal(incomplete=False)
                 switch = await record_failure(error)
                 if switch is None:
                     if error.kind == "too_long":
@@ -373,15 +381,30 @@ async def run_agent(
         nonlocal incomplete
         incomplete = incomplete or mark_incomplete
         call_messages = messages + [{"role": "user", "content": CLOSING_INSTRUCTION}]
-        empty_retried = False
+        final_providers: set[str] = set()
         while True:
+            if chain.current is None:
+                raise AppError(503, "llm_unavailable", "The AI services are busy. Try again in a minute.")
+            current_name, current_model = chain.current
+            if current_name in final_providers:
+                switch = await record_failure(ProviderError("bad_response", current_name, current_model))
+                if switch is None:
+                    raise AppError(503, "llm_unavailable", "The AI services are busy. Try again in a minute.")
+                continue
+            final_providers.add(current_name)
             try:
                 result = await call_provider(call_messages, final=True, call_tools=None)
             except _ProviderSwitched:
                 continue
             response_message = result_message(result)
             text = safe_text(_get(response_message, "content"))
-            # A final call's tool calls are deliberately ignored.
+            final_calls = _get(response_message, "tool_calls", []) or []
+            if final_calls or not text.strip():
+                error = ProviderError("bad_response", result.provider, result.model)
+                switch = await record_failure(error)
+                if switch is None:
+                    raise AppError(503, "llm_unavailable", "The AI services are busy. Try again in a minute.")
+                continue
             finish_reason = result.finish_reason
             if finish_reason == "length":
                 incomplete = True
@@ -397,17 +420,15 @@ async def run_agent(
                     "used_google": google_used,
                     "incomplete": incomplete,
                 }
-            if empty_retried:
-                raise AppError(503, "llm_unavailable", "The AI services are busy. Try again in a minute.")
-            empty_retried = True
-
     try:
         answer: dict[str, Any] | None = None
         force_final = False
-        empty_retry_needed = False
+        force_final_incomplete = False
         while answer is None:
             if force_final or steps >= STEP_LIMIT or total_tool_calls >= TOOL_CALL_LIMIT or remaining() <= FINAL_RESERVE_SECONDS:
-                answer = await final_answer(mark_incomplete=True)
+                answer = await final_answer(mark_incomplete=(force_final_incomplete
+                    or steps >= STEP_LIMIT or total_tool_calls >= TOOL_CALL_LIMIT
+                    or remaining() <= FINAL_RESERVE_SECONDS))
                 break
 
             current = chain.current
@@ -426,6 +447,7 @@ async def run_agent(
             except _GoFinal as signal:
                 incomplete = incomplete or signal.incomplete
                 force_final = True
+                force_final_incomplete = force_final_incomplete or signal.incomplete
                 continue
             except _ProviderSwitched:
                 continue
@@ -436,6 +458,10 @@ async def run_agent(
             text = safe_text(_get(response_message, "content"))
             raw_calls = _get(response_message, "tool_calls", []) or []
 
+            if result.finish_reason == "length" and raw_calls:
+                incomplete = True
+                force_final = True
+                continue
             if result.finish_reason == "length":
                 incomplete = True
                 if text:
@@ -445,17 +471,13 @@ async def run_agent(
                     break
 
             if not raw_calls:
-                if text:
+                if text.strip():
                     text, cut = clean_result(text)
                     incomplete = incomplete or cut
                     answer = {"text": text, "sources": answer_sources(text), "provider": result.provider,
                               "model": result.model, "used_google": google_used, "incomplete": incomplete}
                     break
-                if empty_retry_needed:
-                    raise AppError(503, "llm_unavailable", "The AI services are busy. Try again in a minute.")
-                empty_retry_needed = True
-                force_final = True
-                continue
+                raise AppError(503, "llm_unavailable", "The AI services are busy. Try again in a minute.")
 
             if current[0] == "groq":
                 groq_tool_rounds += 1
@@ -469,16 +491,35 @@ async def run_agent(
                     payload["id"] = call_id
                 function = payload.get("function") or {}
                 tool_name = function.get("name") if isinstance(function, dict) else ""
+                invalid_tool = False
+                if not isinstance(tool_name, str):
+                    tool_name = ""
+                    invalid_tool = True
+                try:
+                    tool_name.encode("utf-8")
+                except UnicodeEncodeError:
+                    tool_name = ""
+                    invalid_tool = True
                 name = tool_name if tool_name in TOOL_NAMES else "unknown"
+                if invalid_tool:
+                    payload["function"]["name"] = "unknown"
                 arguments_text = function.get("arguments", "") if isinstance(function, dict) else ""
                 if not isinstance(arguments_text, str):
                     arguments_text = safe_text(arguments_text)
                 try:
+                    arguments_text.encode("utf-8")
+                except UnicodeEncodeError:
+                    arguments_text = ""
+                    invalid_tool = True
+                if invalid_tool:
+                    payload["function"]["arguments"] = "{}"
+                try:
                     parsed_args = json.loads(arguments_text)
                     cache_key = name + ":" + json.dumps(parsed_args, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-                except (json.JSONDecodeError, TypeError, ValueError):
+                except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
                     parsed_args = None
                     cache_key = ""
+                    payload["function"]["arguments"] = "{}"
                 event_label = {
                     "calculate": "Calculating",
                     "get_current_time": "Getting current time",
@@ -519,7 +560,11 @@ async def run_agent(
                         search_calls += 1
                     if name == "read_page":
                         page_calls += 1
-                    if name in disabled:
+                    if invalid_tool:
+                        from backend.tools.basic import ToolOutcome
+                        outcome = ToolOutcome("TOOL_ERROR: invalid tool arguments.", failed=True,
+                                              counts_as_failure=False, label="Using tool")
+                    elif name in disabled:
                         from backend.tools.basic import ToolOutcome
                         outcome = ToolOutcome("TOOL_ERROR: this tool is temporarily disabled.", failed=True,
                                               counts_as_failure=False, label="Tool disabled")
@@ -563,7 +608,12 @@ async def run_agent(
         update_metrics()
         return answer
     finally:
-        await chain.close()
+        try:
+            await chain.close()
+        except Exception as exc:
+            log_exception(logging.getLogger("backend.agent.loop"), exc,
+                          request_id=request_id, event="exception", level=logging.WARNING,
+                          error_code="chain_close_failed")
 
 
 async def _no_event(name: str, data: dict[str, Any]) -> None:

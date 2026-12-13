@@ -149,13 +149,12 @@ def test_summary_input_is_trimmed_to_budget_and_keeps_question_whole():
     assert len(user_message) < len(answer) + len("QUESTION:\nPreserve this question exactly?\nANSWER:\n")
 
 
-@pytest.mark.parametrize("content", ["not json", '{"title":"", "body":"body"}', '{"title":"Title", "body":""}',
-                                       '{"title":"Title", "body":"x" * 2501}'])
+@pytest.mark.parametrize("content", ["not json", '{"title":"", "body":"body"}', '{"title":"Title", "body":""}'])
 def test_unusable_summary_uses_full_fallback(content):
     settings = note_settings()
     def gemini_handler(request):
         body = json.loads(request.content)
-        output = content if content != '{"title":"Title", "body":"x" * 2501}' else json.dumps({"title":"Title", "body":"x" * 2501})
+        output = content
         return httpx2.Response(200, json={"id":"fake", "object":"chat.completion", "created":1,
             "model":body["model"], "choices":[{"index":0,"message":{"role":"assistant","content":output},"finish_reason":"stop"}]}, request=request)
     app = create_app(settings)

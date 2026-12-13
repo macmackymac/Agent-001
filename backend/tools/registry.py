@@ -120,9 +120,15 @@ def _has_surrogate(value: Any) -> bool:
         except UnicodeEncodeError:
             return True
     if isinstance(value, dict):
-        return any(_has_surrogate(key) or _has_surrogate(item) for key, item in value.items())
+        try:
+            return any(_has_surrogate(key) or _has_surrogate(item) for key, item in value.items())
+        except RecursionError:
+            return True
     if isinstance(value, list):
-        return any(_has_surrogate(item) for item in value)
+        try:
+            return any(_has_surrogate(item) for item in value)
+        except RecursionError:
+            return True
     return False
 
 
@@ -180,6 +186,7 @@ async def execute_tool(
     now: dt.datetime,
     executor: Callable[[str, dict[str, Any]], Any] | None = None,
     context: ToolContext | None = None,
+    timeout: float = TOOL_TIMEOUT_SECONDS,
 ) -> ToolOutcome:
     if name not in TOOL_NAMES:
         return ToolOutcome(f"{TOOL_ERROR} unknown tool.", failed=True, counts_as_failure=False, label="Using tool")
@@ -193,8 +200,8 @@ async def execute_tool(
         "save_to_google_drive": "Saving a file to Google Drive",
     }[name]
     try:
-        parsed = json.loads(raw_arguments)
-    except (json.JSONDecodeError, TypeError):
+        parsed = json.loads(raw_arguments if raw_arguments.strip() else "{}")
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
         return ToolOutcome(f"{TOOL_ERROR} invalid tool arguments.", failed=True, counts_as_failure=False,
                            label=label)
     arguments = _valid_arguments(name, parsed, default_timezone)
@@ -224,7 +231,7 @@ async def execute_tool(
         return await read_page(arguments["url"], context)
 
     try:
-        value = await asyncio.wait_for(run(), timeout=TOOL_TIMEOUT_SECONDS)
+        value = await asyncio.wait_for(run(), timeout=min(TOOL_TIMEOUT_SECONDS, max(0.0, timeout)))
     except TimeoutError:
         return ToolOutcome(f"{TOOL_ERROR} tool timed out.", failed=True, counts_as_failure=True, label=label)
     except Exception:

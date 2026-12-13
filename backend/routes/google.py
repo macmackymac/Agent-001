@@ -9,6 +9,7 @@ import logging
 import secrets
 import time
 from urllib.parse import urlencode
+from dataclasses import dataclass
 
 import httpx
 from fastapi import APIRouter, Request, Response
@@ -31,6 +32,12 @@ SCOPES = {
     "drive": "https://www.googleapis.com/auth/drive.file",
     "calendar": "https://www.googleapis.com/auth/calendar.readonly",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class RefreshResult:
+    tokens: dict | None
+    rejected: bool = False
 
 
 def _cookie(response: Response, name: str, value: str, settings: Settings, max_age: int) -> None:
@@ -140,7 +147,8 @@ async def google_callback(request: Request):
     expiry = oauth_data.get("expires_at") if oauth_data else None
     if (not oauth_data or not isinstance(oauth_data.get("state"), str)
             or type(expiry) is not int or expiry <= int(time.time())
-            or not hmac.compare_digest(oauth_data["state"], supplied_state)):
+            or not hmac.compare_digest(oauth_data["state"].encode("utf-8", "surrogatepass"),
+                                       supplied_state.encode("utf-8", "surrogatepass"))):
         return response
     if request.query_params.get("error") == "access_denied":
         cancelled = _redirect(settings, "cancelled")
@@ -165,11 +173,11 @@ async def google_callback(request: Request):
     return connected
 
 
-async def refresh_tokens(request: Request, tokens: dict) -> dict | None:
+async def refresh_tokens(request: Request, tokens: dict) -> RefreshResult:
     settings: Settings = request.app.state.settings
     refresh_token = tokens.get("refresh_token")
     if not isinstance(refresh_token, str) or not refresh_token:
-        return None
+        return RefreshResult(None)
     data = {"client_id": settings.google_client_id, "client_secret": settings.google_client_secret,
             "refresh_token": refresh_token, "grant_type": "refresh_token"}
     try:
@@ -177,17 +185,23 @@ async def refresh_tokens(request: Request, tokens: dict) -> dict | None:
             async with httpx.AsyncClient(transport=_transport(request), timeout=10, trust_env=False) as client:
                 response = await client.post(GOOGLE_TOKEN_URL, data=data)
         if response.status_code < 200 or response.status_code >= 300:
-            return None
+            try:
+                error_payload = response.json()
+            except (ValueError, TypeError):
+                error_payload = None
+            rejected = (isinstance(error_payload, dict)
+                        and error_payload.get("error") == "invalid_grant")
+            return RefreshResult(None, rejected=rejected)
         payload = response.json()
         if not isinstance(payload, dict):
-            return None
+            return RefreshResult(None)
         access_token, expires_in = payload.get("access_token"), payload.get("expires_in")
         if not isinstance(access_token, str) or type(expires_in) not in (int, float) or expires_in <= 0:
-            return None
-        return {"access_token": access_token, "refresh_token": refresh_token,
-                "expires_at": int(time.time() + expires_in), "scopes": tokens.get("scopes", [])}
+            return RefreshResult(None)
+        return RefreshResult({"access_token": access_token, "refresh_token": refresh_token,
+                              "expires_at": int(time.time() + expires_in), "scopes": tokens.get("scopes", [])})
     except (httpx.HTTPError, TimeoutError, ValueError, TypeError, json.JSONDecodeError):
-        return None
+        return RefreshResult(None)
 
 
 @router.post("/api/google/disconnect")

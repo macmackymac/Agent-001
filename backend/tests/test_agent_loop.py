@@ -134,12 +134,14 @@ def test_time_limit_uses_final_reserve_and_marks_incomplete():
     assert answer["incomplete"] is True
 
 
-def test_empty_text_gets_one_extra_call_without_tools():
-    chain = FakeChain([result(""), result("Recovered answer")])
-    (answer, _), _, _ = run(chain)
+def test_empty_provider_response_switches_to_groq_without_retrying_empty_text():
+    chain = FakeChain([ProviderError("bad_response", "gemini", "gemini-3.5-flash-lite"),
+                       result("Recovered answer", provider="groq", model="openai/gpt-oss-120b")])
+    (answer, _), _, events = run(chain)
     assert answer["text"] == "Recovered answer"
     assert len(chain.calls) == 2
-    assert chain.calls[-1][1] is None
+    assert any(name == "switch" and data == {"from": "gemini", "to": "groq"}
+               for name, data in events)
 
 
 def test_tool_failures_disable_after_two_consecutive_failures_and_success_resets():
@@ -184,14 +186,18 @@ def test_bad_arguments_and_unknown_tool_do_not_disable_tools_and_missing_id_is_p
 
 
 @pytest.mark.parametrize("remaining", [164.9, 165.0])
-def test_groq_tool_call_165_second_boundary(remaining):
+def test_groq_search_schema_165_second_boundary(remaining, monkeypatch):
+    import backend.agent.loop as agent_loop
+    search_schema = [{"type": "function", "function": {"name": "search_web"}}]
+    monkeypatch.setattr(agent_loop, "schemas_for",
+                        lambda enabled=None: search_schema if enabled and "search_web" in enabled else [])
     clock = FakeClock(240.0 - remaining)
     chain = FakeChain([result("At boundary", provider="groq", model="openai/gpt-oss-120b")],
                       current=("groq", "openai/gpt-oss-120b"))
     (answer, _), _, _ = run(chain, clock=clock, started_at=0)
     if remaining < 165:
         assert chain.calls[0][1] is None
-        assert answer["incomplete"] is True
+        assert answer["incomplete"] is False
     else:
         assert chain.calls[0][1] is not None
         assert answer["incomplete"] is False
@@ -219,13 +225,14 @@ def test_groq_429_over_65_seconds_skips_wait_and_goes_to_final():
     clock = FakeClock()
     chain = FakeChain([
         ProviderError("rate_limited", "groq", groq_model, 429, 66),
-        result("Final without waiting", provider="groq", model=groq_model),
+        result("Must not make an extra Groq call", provider="groq", model=groq_model),
     ], current=("groq", groq_model))
-    (answer, _), clock, _ = run(chain, clock=clock)
+    with pytest.raises(AppError) as error:
+        run(chain, clock=clock)
     assert clock.sleeps == []
     assert chain.current == ("groq", groq_model)
-    assert chain.calls[1][1] is None
-    assert answer["text"] == "Final without waiting"
+    assert error.value.code == "llm_unavailable"
+    assert len(chain.calls) == 1
 
 
 def test_plain_json_never_waits_on_tool_calls_and_waits_once_on_final():
@@ -323,14 +330,15 @@ def test_gemini_search_110_second_boundary(remaining, monkeypatch):
     import backend.agent.loop as agent_loop
 
     search_schema = [{"type": "function", "function": {"name": "search_web"}}]
-    monkeypatch.setattr(agent_loop, "schemas_for", lambda enabled=None: search_schema)
+    monkeypatch.setattr(agent_loop, "schemas_for",
+                        lambda enabled=None: search_schema if enabled and "search_web" in enabled else [])
     clock = FakeClock(240.0 - remaining)
     chain = FakeChain([result("Search planning response")])
     (answer, _), _, _ = run(chain, clock=clock, started_at=0)
     if remaining < 110:
         assert len(chain.calls) == 1
         assert chain.calls[0][1] is None
-        assert answer["incomplete"] is True
+        assert answer["incomplete"] is False
     else:
         assert chain.calls[0][1] == search_schema
         assert answer["incomplete"] is False

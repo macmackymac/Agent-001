@@ -17,7 +17,9 @@ PAGE_TIMEOUT_SECONDS = 10.0
 PAGE_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_CHARS = 12_000
 PAGE_USER_AGENT = "appa-chatbot/2.0"
-URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+URL_RE = re.compile(
+    r"https?://[^\s<>\"'\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff"
+    r"\uff00-\uffef]+", re.IGNORECASE)
 META_CHARSET_RE = re.compile(
     r"<meta\b[^>]*(?:charset\s*=\s*['\"]?\s*([\w.-]+)|"
     r"content\s*=\s*['\"][^'\"]*charset\s*=\s*([\w.-]+))",
@@ -48,7 +50,7 @@ def canonical_url(value: str) -> str | None:
 
 
 def _trim_url(value: str) -> str:
-    value = value.rstrip(".,;:!?")
+    value = value.rstrip(".,;:!?*|")
     for opening, closing in (("(", ")"), ("[", "]"), ("{", "}")):
         while value.endswith(closing) and value.count(closing) > value.count(opening):
             value = value[:-1]
@@ -74,6 +76,8 @@ def _public_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     candidate = address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) else None
     if candidate is not None:
         return candidate.is_global
+    if isinstance(address, ipaddress.IPv6Address) and address in ipaddress.IPv6Network("fec0::/10"):
+        return False
     return address.is_global and not address.is_multicast and not address.is_reserved
 
 
@@ -232,6 +236,10 @@ def _extract(text: str, content_type: str, url: str) -> tuple[str, str]:
     return title or fallback_title, (extracted or "").strip()
 
 
+def _decode_and_extract(body: bytes, content_type: str, url: str) -> tuple[str, str]:
+    return _extract(_decode(body, content_type), content_type, url)
+
+
 async def read_page(url: str, context: ToolContext) -> ToolOutcome:
     canonical = canonical_url(url)
     if canonical is None or canonical not in context.allowed_urls:
@@ -261,8 +269,8 @@ async def read_page(url: str, context: ToolContext) -> ToolOutcome:
                 if media_type not in {"text/html", "application/xhtml+xml", "text/plain"}:
                     return ToolOutcome(f"{TOOL_ERROR} unsupported page content type: {media_type or 'unknown'}.",
                                        failed=True, counts_as_failure=False, label="Reading page")
-                decoded = _decode(body, headers.get("content-type", ""))
-                title, content = _extract(decoded, media_type, current)
+                title, content = await asyncio.to_thread(
+                    _decode_and_extract, body, headers.get("content-type", ""), current)
                 marker = "\n[Page text shortened to 12,000 characters.]"
                 if len(content) > PAGE_MAX_CHARS:
                     content = content[:PAGE_MAX_CHARS - len(marker)] + marker

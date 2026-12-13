@@ -23,6 +23,7 @@ from backend.routes.google import refresh_tokens, GOOGLE_COOKIE_LIFETIME_SECONDS
 
 router = APIRouter()
 STREAM_KEEPALIVE_SECONDS = 10.0
+JSON_QUESTION_LIMIT_SECONDS = 100.0
 
 
 def _valid_utf8(value: str) -> str:
@@ -176,7 +177,7 @@ class ChatResponse(Response):
         worker = asyncio.create_task(self._run())
         watcher = asyncio.create_task(self._watch_disconnect(receive, disconnected))
         try:
-            timeout = max(0.0, 100.0 - (self.dependencies.clock() - self.started_at))
+            timeout = max(0.0, JSON_QUESTION_LIMIT_SECONDS - (self.dependencies.clock() - self.started_at))
             done, _ = await asyncio.wait(
                 {worker, watcher}, timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED,
@@ -185,6 +186,20 @@ class ChatResponse(Response):
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
                 return
+            if watcher in done and not watcher.cancelled():
+                watch_error = watcher.exception()
+                if watch_error is not None:
+                    log_exception(logging.getLogger("backend.chat"), watch_error,
+                                  request_id=self.request_id, event="exception", route="/api/chat",
+                                  status=500, error_code="receive_failed")
+                    time_left = max(0.0, JSON_QUESTION_LIMIT_SECONDS
+                                    - (self.dependencies.clock() - self.started_at))
+                    try:
+                        await asyncio.wait_for(worker, timeout=time_left)
+                        done.add(worker)
+                    except TimeoutError:
+                        worker.cancel()
+                        await asyncio.gather(worker, return_exceptions=True)
             if worker not in done:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
@@ -294,11 +309,12 @@ async def chat(payload: ChatInput, request: Request):
                 clear_google_cookie = True
             elif (not isinstance(google_tokens.get("expires_at"), (int, float))
                   or google_tokens["expires_at"] <= time.time() + 300):
-                refreshed = await refresh_tokens(request, google_tokens)
-                if refreshed is None:
+                refresh_result = await refresh_tokens(request, google_tokens)
+                if refresh_result.tokens is None:
                     google_tokens = None
-                    clear_google_cookie = True
+                    clear_google_cookie = refresh_result.rejected
                 else:
+                    refreshed = refresh_result.tokens
                     google_tokens = refreshed
                     try:
                         google_cookie_value = encrypt_google_cookie(settings, refreshed)

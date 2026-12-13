@@ -133,7 +133,7 @@ def _parse_summary(text: str) -> tuple[str, str] | None:
     if not isinstance(value, dict) or not isinstance(value.get("title"), str) or not isinstance(value.get("body"), str):
         return None
     title, body = _collapse_title(value["title"]), value["body"].strip()
-    if not title or not body or not title.strip() or len(body) > 2500:
+    if not title or not body or not title.strip():
         return None
     return _short_title(title), body
 

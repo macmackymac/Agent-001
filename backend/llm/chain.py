@@ -113,6 +113,11 @@ class LLMChain:
         choices = getattr(completion, "choices", None)
         if not choices or not getattr(choices[0], "message", None):
             raise ProviderError("bad_response", provider.name, provider.model)
+        response_message = choices[0].message
+        response_content = getattr(response_message, "content", None)
+        response_calls = getattr(response_message, "tool_calls", None) or []
+        if not response_calls and (not isinstance(response_content, str) or not response_content.strip()):
+            raise ProviderError("bad_response", provider.name, provider.model)
         finish_reason = getattr(choices[0], "finish_reason", None)
         return LLMResult(provider.name, provider.model, completion, (), omitted,
                          input_tokens, total_tokens, finish_reason)

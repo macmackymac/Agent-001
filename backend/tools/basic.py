@@ -76,7 +76,7 @@ def _eval_node(node: ast.AST, *, remaining_nodes: list[int]) -> int | float:
         if isinstance(node.op, ast.Pow):
             if abs(right) > MAX_EXPONENT:
                 raise ValueError
-            if left == 0 and right <= 0:
+            if left == 0 and right < 0:
                 raise ZeroDivisionError
             if type(left) is int and type(right) is int and right > 0:
                 powered = 1
