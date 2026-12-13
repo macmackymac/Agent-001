@@ -45,6 +45,7 @@ class AgentDependencies:
     search_transport_factory: Callable[[], Any] | None = None
     page_transport_factory: Callable[[str, str, int], Any] | None = None
     dns_resolver: Callable[[str], Any] | None = None
+    google_service_factory: Callable[[str, Any], Any] | None = None
 
 
 @dataclass(slots=True)
@@ -78,6 +79,7 @@ async def run_agent(
     emit: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     metrics: AgentMetrics | None = None,
     assistant_sources: list[str] | None = None,
+    google_tokens: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one stateless chat question and return the API answer data."""
     if not settings.gemini_api_key and not settings.groq_api_key:
@@ -95,7 +97,7 @@ async def run_agent(
         persona,
         now=dependencies.wall_clock(),
         timezone=timezone,
-        google_connected=False,
+        google_connected=bool(google_tokens),
     )
     messages = [{"role": "system", "content": system}]
     for item in history:
@@ -118,6 +120,8 @@ async def run_agent(
         dns_resolver=dependencies.dns_resolver,
         search_transport_factory=dependencies.search_transport_factory,
         page_transport_factory=dependencies.page_transport_factory,
+        google_tokens=google_tokens,
+        google_service_factory=dependencies.google_service_factory,
     )
 
     chain = dependencies.chain_factory()
@@ -135,6 +139,7 @@ async def run_agent(
     page_calls = 0
     pages_read = 0
     groq_search_offered = False
+    google_used = False
 
     def update_metrics() -> None:
         metrics.provider, metrics.model = chain.current or (None, None)
@@ -208,6 +213,14 @@ async def run_agent(
     def available_tool_schemas(provider: str) -> list[dict[str, Any]]:
         nonlocal incomplete
         enabled = set(TOOL_NAMES) - disabled
+        required_scopes = {
+            "read_recent_emails": "https://www.googleapis.com/auth/gmail.readonly",
+            "get_calendar_events": "https://www.googleapis.com/auth/calendar.readonly",
+            "save_to_google_drive": "https://www.googleapis.com/auth/drive.file",
+        }
+        granted_scopes = set(google_tokens.get("scopes", [])) if google_tokens else set()
+        enabled.difference_update(name for name, scope in required_scopes.items()
+                                  if scope not in granted_scopes)
         if not settings.groq_api_key:
             enabled.discard("search_web")
         if provider == "groq" and (successful_search or groq_search_offered or pages_read > 0):
@@ -264,7 +277,7 @@ async def run_agent(
         return True
 
     async def execute_tool_call(name: str, arguments_text: str, provider: str):
-        nonlocal waits, incomplete
+        nonlocal waits, incomplete, google_used
         minimum = 165 if provider == "groq" else 110
 
         async def run_once():
@@ -381,7 +394,7 @@ async def run_agent(
                     "sources": answer_sources(text),
                     "provider": result.provider,
                     "model": result.model,
-                    "used_google": False,
+                    "used_google": google_used,
                     "incomplete": incomplete,
                 }
             if empty_retried:
@@ -428,7 +441,7 @@ async def run_agent(
                 if text:
                     text, cut = clean_result(text)
                     answer = {"text": text, "sources": answer_sources(text), "provider": result.provider,
-                              "model": result.model, "used_google": False, "incomplete": True}
+                              "model": result.model, "used_google": google_used, "incomplete": True}
                     break
 
             if not raw_calls:
@@ -436,7 +449,7 @@ async def run_agent(
                     text, cut = clean_result(text)
                     incomplete = incomplete or cut
                     answer = {"text": text, "sources": answer_sources(text), "provider": result.provider,
-                              "model": result.model, "used_google": False, "incomplete": incomplete}
+                              "model": result.model, "used_google": google_used, "incomplete": incomplete}
                     break
                 if empty_retry_needed:
                     raise AppError(503, "llm_unavailable", "The AI services are busy. Try again in a minute.")
@@ -527,6 +540,8 @@ async def run_agent(
                         successful_search = True
                     if name == "read_page" and not outcome_failed:
                         pages_read += 1
+                    if name in {"read_recent_emails", "get_calendar_events", "save_to_google_drive"} and not outcome_failed:
+                        google_used = True
                     if name in TOOL_NAMES and name not in tool_names:
                         tool_names.append(name)
                     if counts_as_failure:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,8 +57,12 @@ class Settings:
         problems: list[str] = []
         if not self.app_base_url:
             problems.append("APP_BASE_URL is required.")
-        elif self.app_base_url.endswith("/"):
-            problems.append("APP_BASE_URL must not end with a slash.")
+        else:
+            parts = urlsplit(self.app_base_url)
+            if (self.app_base_url.endswith("/") or parts.scheme not in {"http", "https"}
+                    or not parts.hostname or parts.username or parts.password
+                    or parts.path or parts.query or parts.fragment):
+                problems.append("APP_BASE_URL must contain only a scheme and host, without a trailing slash.")
         if len(self.app_password) < 12:
             problems.append("APP_PASSWORD must be at least 12 characters.")
         if len(self.session_secret) < 32:
@@ -68,11 +73,14 @@ class Settings:
 
     @property
     def google_configured(self) -> bool:
-        return bool(
-            self.cookie_encryption_key
-            and self.google_client_id
-            and self.google_client_secret
-        )
+        if not (self.cookie_encryption_key and self.google_client_id and self.google_client_secret):
+            return False
+        try:
+            from cryptography.fernet import Fernet
+            Fernet(self.cookie_encryption_key.encode("ascii"))
+        except (ValueError, UnicodeError):
+            return False
+        return True
 
     @property
     def save_to_vault_configured(self) -> bool:

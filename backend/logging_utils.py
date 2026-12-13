@@ -29,6 +29,10 @@ def configure_logging() -> None:
     root.setLevel(logging.INFO)
     for name in QUIET_LIBRARY_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
+    # Uvicorn's default access format includes the full query string. OAuth
+    # callbacks carry a one-use authorization code and state in that string.
+    access_logger = logging.getLogger("uvicorn.access")
+    access_logger.disabled = True
 
 
 def log_event(logger: logging.Logger, event: str, *, level: int = logging.INFO, **fields: Any) -> None:

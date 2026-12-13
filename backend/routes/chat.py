@@ -18,6 +18,8 @@ from backend.agent.personas import get_persona
 from backend.errors import AppError, error_payload
 from backend.logging_utils import log_exception
 from backend.settings import Settings
+from backend.security import GOOGLE_COOKIE, decrypt_google_cookie, encrypt_google_cookie
+from backend.routes.google import refresh_tokens, GOOGLE_COOKIE_LIFETIME_SECONDS
 
 router = APIRouter()
 STREAM_KEEPALIVE_SECONDS = 10.0
@@ -107,7 +109,9 @@ class ChatResponse(Response):
     media_type = "text/event-stream"
 
     def __init__(self, *, payload: ChatInput, settings: Settings, dependencies: AgentDependencies,
-                 request_id: str, started_at: float, streamed: bool, metrics: AgentMetrics) -> None:
+                 request_id: str, started_at: float, streamed: bool, metrics: AgentMetrics,
+                 google_tokens: dict[str, Any] | None = None,
+                 google_cookie_value: str | None = None, clear_google_cookie: bool = False) -> None:
         super().__init__(content=b"", status_code=200, media_type=None)
         self.payload = payload
         self.settings = settings
@@ -116,6 +120,9 @@ class ChatResponse(Response):
         self.started_at = started_at
         self.streamed = streamed
         self.metrics = metrics
+        self.google_tokens = google_tokens
+        self.google_cookie_value = google_cookie_value
+        self.clear_google_cookie = clear_google_cookie
 
     async def __call__(self, scope, receive, send) -> None:
         if not self.streamed:
@@ -143,7 +150,19 @@ class ChatResponse(Response):
             emit=emit,
             metrics=self.metrics,
             assistant_sources=assistant_sources,
+            google_tokens=self.google_tokens,
         )
+
+    def _google_cookie_headers(self) -> list[tuple[bytes, bytes]]:
+        response = Response()
+        if self.clear_google_cookie:
+            response.delete_cookie(GOOGLE_COOKIE, path="/", secure=self.settings.app_env == "production",
+                                   httponly=True, samesite="lax")
+        elif self.google_cookie_value:
+            response.set_cookie(GOOGLE_COOKIE, self.google_cookie_value,
+                                max_age=GOOGLE_COOKIE_LIFETIME_SECONDS, httponly=True,
+                                samesite="lax", secure=self.settings.app_env == "production", path="/")
+        return [(b"set-cookie", value) for name, value in response.raw_headers if name.lower() == b"set-cookie"]
 
     async def _watch_disconnect(self, receive, disconnected: asyncio.Event) -> None:
         while True:
@@ -186,7 +205,8 @@ class ChatResponse(Response):
             encoded = json.dumps(body, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
             await send({"type": "http.response.start", "status": status,
                         "headers": [(b"content-type", b"application/json; charset=utf-8"),
-                                    (b"content-length", str(len(encoded)).encode("ascii"))]})
+                                    (b"content-length", str(len(encoded)).encode("ascii")),
+                                    *self._google_cookie_headers()]})
             await send({"type": "http.response.body", "body": encoded, "more_body": False})
         finally:
             for task in (worker, watcher):
@@ -198,7 +218,8 @@ class ChatResponse(Response):
         await send({"type": "http.response.start", "status": 200,
                     "headers": [(b"content-type", b"text/event-stream; charset=utf-8"),
                                 (b"x-accel-buffering", b"no"),
-                                (b"cache-control", b"no-store")]})
+                                (b"cache-control", b"no-store"),
+                                *self._google_cookie_headers()]})
         await send({"type": "http.response.body", "body": _event_bytes("status", {"text": "Thinking"}),
                     "more_body": True})
         queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
@@ -262,6 +283,28 @@ async def chat(payload: ChatInput, request: Request):
     if get_persona(payload.persona) is None:
         raise AppError(400, "invalid_request", "The selected persona is not available.")
     dependencies: AgentDependencies = request.app.state.agent_dependencies
+    google_tokens = None
+    google_cookie_value = None
+    clear_google_cookie = False
+    if settings.google_configured:
+        raw_google_cookie = request.cookies.get(GOOGLE_COOKIE)
+        if raw_google_cookie:
+            google_tokens = decrypt_google_cookie(settings, raw_google_cookie)
+            if google_tokens is None:
+                clear_google_cookie = True
+            elif (not isinstance(google_tokens.get("expires_at"), (int, float))
+                  or google_tokens["expires_at"] <= time.time() + 300):
+                refreshed = await refresh_tokens(request, google_tokens)
+                if refreshed is None:
+                    google_tokens = None
+                    clear_google_cookie = True
+                else:
+                    google_tokens = refreshed
+                    try:
+                        google_cookie_value = encrypt_google_cookie(settings, refreshed)
+                    except ValueError:
+                        google_tokens = None
+                        clear_google_cookie = True
     metrics = AgentMetrics()
     request.state.agent_metrics = metrics
     request_id = getattr(request.state, "request_id", "r_unknown")
@@ -269,4 +312,5 @@ async def chat(payload: ChatInput, request: Request):
     streamed = "application/json" not in request.headers.get("accept", "")
     return ChatResponse(payload=payload, settings=settings, dependencies=dependencies,
                         request_id=request_id, started_at=started_at,
-                        streamed=streamed, metrics=metrics)
+                        streamed=streamed, metrics=metrics, google_tokens=google_tokens,
+                        google_cookie_value=google_cookie_value, clear_google_cookie=clear_google_cookie)

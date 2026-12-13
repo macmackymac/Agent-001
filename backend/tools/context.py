@@ -19,4 +19,6 @@ class ToolContext:
     dns_resolver: Callable[[str], Any] | None = None
     search_transport_factory: Callable[[], httpx.AsyncBaseTransport] | None = None
     page_transport_factory: Callable[[str, str, int], httpx.AsyncBaseTransport] | None = None
+    google_tokens: dict[str, Any] | None = None
+    google_service_factory: Callable[[str, Any], Any] | None = None
 

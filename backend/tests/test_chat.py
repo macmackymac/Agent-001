@@ -343,7 +343,8 @@ def test_stream_sends_keepalives_during_slow_work(phase, monkeypatch):
 def test_l3_groq_budget_with_real_prompt_and_tool_schemas(japanese):
     from backend.agent.budget import estimate_request_tokens
     from backend.llm.chain import LLMChain, ProviderError
-    from backend.tools.registry import schemas_for
+    from backend.tools.registry import TOOL_NAMES, schemas_for
+    all_tool_schemas = schemas_for(set(TOOL_NAMES))
 
     settings = chat_settings()
     persona = max(list_personas(), key=lambda item: len(item.prompt))
@@ -402,7 +403,7 @@ def test_l3_groq_budget_with_real_prompt_and_tool_schemas(japanese):
             FakeProvider("groq", "openai/gpt-oss-120b"),
         ])
         try:
-            return await chain.complete(messages, schemas_for(), question_index=question_index)
+            return await chain.complete(messages, all_tool_schemas, question_index=question_index)
         finally:
             await chain.close()
 
@@ -413,8 +414,8 @@ def test_l3_groq_budget_with_real_prompt_and_tool_schemas(japanese):
                          if item.get("role") == "user" and item.get("content") == question)
     assert completed.provider == "groq"
     assert body_size <= 5800
-    assert captured["gemini_tools"] == schemas_for()
-    assert captured["tools"] in (None, schemas_for())
+    assert captured["gemini_tools"] == all_tool_schemas
+    assert captured["tools"] in (None, all_tool_schemas)
     assert captured["messages"][0]["content"] == system
     assert FIXED_RULES in captured["messages"][0]["content"]
     assert sent_question["content"] == question

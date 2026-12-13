@@ -4,6 +4,8 @@ import hashlib
 import hmac
 import re
 import time
+import json
+from cryptography.fernet import Fernet, InvalidToken
 
 from backend.settings import Settings
 
@@ -12,6 +14,27 @@ GOOGLE_COOKIE = "appa_google"
 OAUTH_COOKIE = "appa_oauth"
 SESSION_LIFETIME_SECONDS = 30 * 24 * 60 * 60
 MAX_COOKIE_BYTES = 3800
+GOOGLE_COOKIE_LIFETIME_SECONDS = 30 * 24 * 60 * 60
+OAUTH_COOKIE_LIFETIME_SECONDS = 10 * 60
+
+
+def encrypt_google_cookie(settings: Settings, data: dict) -> str:
+    key = settings.cookie_encryption_key.encode("ascii")
+    token = Fernet(key).encrypt(json.dumps(data, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    if len(token.encode("ascii")) > MAX_COOKIE_BYTES:
+        raise ValueError("Encrypted Google cookie exceeds the cookie size limit.")
+    return token
+
+
+def decrypt_google_cookie(settings: Settings, value: str | None) -> dict | None:
+    if not value or len(value.encode("utf-8", "replace")) > MAX_COOKIE_BYTES:
+        return None
+    try:
+        decoded = Fernet(settings.cookie_encryption_key.encode("ascii")).decrypt(value.encode("ascii"))
+        data = json.loads(decoded)
+    except (ValueError, UnicodeError, InvalidToken, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _session_key(settings: Settings) -> bytes:

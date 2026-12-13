@@ -11,6 +11,9 @@ from backend.tools.basic import TOOL_ERROR, ToolOutcome, calculate, get_current_
 from backend.tools.context import ToolContext
 from backend.tools.read_page import read_page
 from backend.tools.search import search_web
+from backend.tools.google import execute_google_tool
+
+GOOGLE_TOOL_NAMES = frozenset({"read_recent_emails", "get_calendar_events", "save_to_google_drive"})
 
 TOOL_SCHEMAS = [
     {
@@ -68,6 +71,34 @@ TOOL_SCHEMAS = [
             },
         },
     },
+    {
+        "type": "function", "function": {
+            "name": "read_recent_emails",
+            "description": "List unread email sender and subject metadata only.",
+            "parameters": {"type": "object", "properties": {
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5}},
+                "required": [], "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "get_calendar_events",
+            "description": "List upcoming calendar event start times and titles.",
+            "parameters": {"type": "object", "properties": {
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10}},
+                "required": [], "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "save_to_google_drive",
+            "description": "Create a new plain text file in Google Drive without overwriting.",
+            "parameters": {"type": "object", "properties": {
+                "filename": {"type": "string", "minLength": 1, "maxLength": 120},
+                "content": {"type": "string", "maxLength": 204800}},
+                "required": ["filename", "content"], "additionalProperties": False},
+        },
+    },
 ]
 
 TOOL_NAMES = frozenset(schema["function"]["name"] for schema in TOOL_SCHEMAS)
@@ -77,7 +108,7 @@ TOOL_TIMEOUT_SECONDS = 20
 
 def schemas_for(enabled: set[str] | None = None) -> list[dict[str, Any]]:
     import copy
-    names = enabled if enabled is not None else TOOL_NAMES
+    names = enabled if enabled is not None else TOOL_NAMES - GOOGLE_TOOL_NAMES
     return copy.deepcopy([schema for schema in TOOL_SCHEMAS if schema["function"]["name"] in names])
 
 
@@ -125,6 +156,19 @@ def _valid_arguments(name: str, arguments: Any, default_timezone: str) -> dict[s
         if set(arguments) != {"url"} or not isinstance(url, str) or not 1 <= len(url) <= 2000:
             return None
         return {"url": url}
+    if name in {"read_recent_emails", "get_calendar_events"}:
+        max_results = arguments.get("max_results", 5 if name == "read_recent_emails" else 10)
+        upper = 10 if name == "read_recent_emails" else 20
+        if set(arguments) - {"max_results"} or type(max_results) is not int or not 1 <= max_results <= upper:
+            return None
+        return {"max_results": max_results}
+    if name == "save_to_google_drive":
+        filename, content = arguments.get("filename"), arguments.get("content")
+        if (set(arguments) != {"filename", "content"} or not isinstance(filename, str)
+                or not isinstance(content, str) or not 1 <= len(filename) <= 120
+                or "/" in filename or "\\" in filename or len(content.encode("utf-8")) > 200 * 1024):
+            return None
+        return {"filename": filename, "content": content}
     return None
 
 
@@ -144,6 +188,9 @@ async def execute_tool(
         "get_current_time": "Getting current time",
         "search_web": "Searching the web",
         "read_page": "Reading page",
+        "read_recent_emails": "Reading recent email metadata",
+        "get_calendar_events": "Reading calendar events",
+        "save_to_google_drive": "Saving a file to Google Drive",
     }[name]
     try:
         parsed = json.loads(raw_arguments)
@@ -172,6 +219,8 @@ async def execute_tool(
                                counts_as_failure=False, label=label)
         if name == "search_web":
             return await search_web(arguments["query"], arguments["max_results"], context=context, now=now)
+        if name in GOOGLE_TOOL_NAMES:
+            return await execute_google_tool(name, arguments, context, now)
         return await read_page(arguments["url"], context)
 
     try:

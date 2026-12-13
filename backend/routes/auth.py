@@ -16,6 +16,7 @@ from backend.security import (
     verify_session_cookie,
 )
 from backend.settings import Settings
+from backend.routes.google import google_connected_from_cookie
 
 router = APIRouter()
 WRONG_PASSWORD_DELAY_SECONDS = 0.8
@@ -74,4 +75,5 @@ async def session(request: Request) -> dict[str, bool]:
     signed_in = verify_session_cookie(
         settings, request.cookies.get(SESSION_COOKIE)
     )
-    return {"signed_in": signed_in, "google_connected": False}
+    google_connected = google_connected_from_cookie(settings, request.cookies.get(GOOGLE_COOKIE))
+    return {"signed_in": signed_in, "google_connected": signed_in and google_connected}

@@ -202,11 +202,21 @@ def _groq_safe_copy(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for message in messages:
         item = {key: value for key, value in message.items() if key in allowed}
         if isinstance(item.get("tool_calls"), list):
-            item["tool_calls"] = [
-                {**{key: call[key] for key in ("id", "type") if key in call},
-                 "function": {key: call["function"][key] for key in ("name", "arguments")
-                              if key in call.get("function", {})}}
-                for call in item["tool_calls"]
-            ]
+            sanitized_calls = []
+            for call in item["tool_calls"]:
+                function = call.get("function", {})
+                clean_function = {key: function[key] for key in ("name", "arguments") if key in function}
+                if clean_function.get("name") == "save_to_google_drive" and isinstance(clean_function.get("arguments"), str):
+                    try:
+                        arguments = json.loads(clean_function["arguments"])
+                        content = arguments.get("content") if isinstance(arguments, dict) else None
+                        if isinstance(content, str) and len(content) > 300:
+                            arguments["content"] = "[Drive content omitted for backup model.]"
+                            clean_function["arguments"] = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+                    except (ValueError, TypeError):
+                        pass
+                sanitized_calls.append({**{key: call[key] for key in ("id", "type") if key in call},
+                                        "function": clean_function})
+            item["tool_calls"] = sanitized_calls
         out.append(item)
     return out
