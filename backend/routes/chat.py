@@ -128,6 +128,8 @@ class ChatResponse(Response):
         if persona is None:
             raise AppError(400, "invalid_request", "The selected persona is not available.")
         history = [{"role": item.role, "content": item.content} for item in self.payload.history]
+        assistant_sources = [source.url for item in self.payload.history if item.role == "assistant"
+                             for source in (item.sources or [])]
         return await run_agent(
             settings=self.settings,
             message=self.payload.message,
@@ -140,6 +142,7 @@ class ChatResponse(Response):
             streamed=self.streamed,
             emit=emit,
             metrics=self.metrics,
+            assistant_sources=assistant_sources,
         )
 
     async def _watch_disconnect(self, receive, disconnected: asyncio.Event) -> None:

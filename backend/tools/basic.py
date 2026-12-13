@@ -4,7 +4,8 @@ import ast
 import datetime as dt
 import math
 import operator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 from zoneinfo import ZoneInfo, available_timezones
 
 TOOL_ERROR = "TOOL_ERROR:"
@@ -35,6 +36,8 @@ class ToolOutcome:
     failed: bool = False
     counts_as_failure: bool = False
     label: str = ""
+    sources: list[dict[str, Any]] = field(default_factory=list)
+    retry_after: float | None = None
 
 
 def _bounded(value: int | float) -> int | float:

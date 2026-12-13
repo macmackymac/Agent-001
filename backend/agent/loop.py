@@ -16,6 +16,8 @@ from backend.llm.base import tool_call_payload
 from backend.llm.chain import LLMChain, LLMResult, ProviderError
 from backend.logging_utils import log_event, log_exception
 from backend.settings import Settings
+from backend.tools.context import ToolContext
+from backend.tools.read_page import canonical_url, user_urls
 from backend.tools.registry import TOOL_NAMES, execute_tool, schemas_for
 
 STEP_LIMIT = 8
@@ -40,6 +42,9 @@ class AgentDependencies:
     wall_clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc)
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     tool_executor: Callable[[str, dict[str, Any]], Any] | None = None
+    search_transport_factory: Callable[[], Any] | None = None
+    page_transport_factory: Callable[[str, str, int], Any] | None = None
+    dns_resolver: Callable[[str], Any] | None = None
 
 
 @dataclass(slots=True)
@@ -72,6 +77,7 @@ async def run_agent(
     streamed: bool = True,
     emit: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     metrics: AgentMetrics | None = None,
+    assistant_sources: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run one stateless chat question and return the API answer data."""
     if not settings.gemini_api_key and not settings.groq_api_key:
@@ -96,6 +102,23 @@ async def run_agent(
         messages.append({"role": item["role"], "content": item["content"]})
     messages.append({"role": "user", "content": message})
     question_index = len(messages) - 1
+    allowed_urls = user_urls(message)
+    for item in history:
+        if item.get("role") == "user":
+            allowed_urls.update(user_urls(item.get("content", "")))
+    for value in assistant_sources or []:
+        normalized = canonical_url(value)
+        if normalized:
+            allowed_urls.add(normalized)
+    tool_context = ToolContext(
+        settings=settings,
+        request_id=request_id,
+        timezone=timezone,
+        allowed_urls=allowed_urls,
+        dns_resolver=dependencies.dns_resolver,
+        search_transport_factory=dependencies.search_transport_factory,
+        page_transport_factory=dependencies.page_transport_factory,
+    )
 
     chain = dependencies.chain_factory()
     waits = 0
@@ -108,6 +131,10 @@ async def run_agent(
     tool_names: list[str] = []
     incomplete = False
     successful_search = False
+    search_calls = 0
+    page_calls = 0
+    pages_read = 0
+    groq_search_offered = False
 
     def update_metrics() -> None:
         metrics.provider, metrics.model = chain.current or (None, None)
@@ -178,6 +205,38 @@ async def run_agent(
             timeout = min(timeout, 25.0)
         return timeout
 
+    def available_tool_schemas(provider: str) -> list[dict[str, Any]]:
+        nonlocal incomplete
+        enabled = set(TOOL_NAMES) - disabled
+        if not settings.groq_api_key:
+            enabled.discard("search_web")
+        if provider == "groq" and (successful_search or groq_search_offered or pages_read > 0):
+            enabled.discard("search_web")
+        if streamed and "search_web" in enabled:
+            minimum = 165 if provider == "groq" else 110
+            if remaining() < minimum:
+                enabled.discard("search_web")
+                incomplete = True
+                return schemas_for(enabled)
+        return schemas_for(enabled)
+
+    def answer_sources(answer_text: str) -> list[dict[str, Any]]:
+        cited_urls = user_urls(answer_text)
+        result: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for source in [*tool_context.page_sources,
+                       *(item for item in tool_context.search_sources
+                         if canonical_url(item["url"]) in cited_urls)]:
+            normalized = canonical_url(source.get("url", ""))
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            result.append({"title": source.get("title", ""), "url": normalized,
+                           "read": bool(source.get("read", False))})
+            if len(result) == 10:
+                break
+        return result
+
     async def maybe_wait(error: ProviderError, *, final: bool, offers_tools: bool) -> bool:
         nonlocal waits
         retry_after = error.retry_after
@@ -204,22 +263,62 @@ async def run_agent(
         await dependencies.sleep(retry_after)
         return True
 
+    async def execute_tool_call(name: str, arguments_text: str, provider: str):
+        nonlocal waits, incomplete
+        minimum = 165 if provider == "groq" else 110
+
+        async def run_once():
+            if name == "search_web" and streamed and remaining() < minimum:
+                incomplete = True
+                from backend.tools.basic import ToolOutcome
+                return ToolOutcome("TOOL_ERROR: search skipped because there isn't enough time left.",
+                                   failed=True, counts_as_failure=False, label="Searching the web")
+            return await execute_tool(
+                name,
+                arguments_text,
+                default_timezone=timezone,
+                now=dependencies.wall_clock(),
+                executor=dependencies.tool_executor,
+                context=tool_context,
+            )
+
+        outcome = await run_once()
+        while name == "search_web" and outcome.retry_after is not None:
+            retry_after = outcome.retry_after
+            if (not streamed or retry_after > GROQ_MAX_WAIT_SECONDS or waits >= 2
+                    or remaining() - retry_after < minimum):
+                from backend.tools.basic import ToolOutcome
+                return ToolOutcome("TOOL_ERROR: web search has reached its limit for now.",
+                                   failed=True, counts_as_failure=True, label="Searching the web")
+            waits += 1
+            await safe_emit("status", {"text": "Waiting to search"})
+            await dependencies.sleep(retry_after)
+            outcome = await run_once()
+        return outcome
+
     async def call_provider(call_messages: list[dict[str, Any]], *, final: bool,
                             call_tools: list[dict[str, Any]] | None) -> LLMResult:
-        nonlocal steps, incomplete
+        nonlocal steps, incomplete, groq_search_offered
         while True:
             current = chain.current
             if current is None:
                 raise AppError(503, "not_configured", "No AI service is configured.")
+            if streamed and not final and call_tools and any(
+                    item.get("function", {}).get("name") == "search_web" for item in call_tools):
+                if remaining() < (165 if current[0] == "groq" else 110):
+                    incomplete = True
+                    call_tools = [item for item in call_tools
+                                  if item.get("function", {}).get("name") != "search_web"]
+                    if not call_tools:
+                        call_tools = None
             offers_tools = bool(call_tools)
             offered_names = {
                 item.get("function", {}).get("name")
                 for item in (call_tools or [])
                 if isinstance(item, dict) and isinstance(item.get("function"), dict)
             }
-            if streamed and offers_tools and not final:
-                minimum = 165 if current[0] == "groq" else 110 if "search_web" in offered_names else None
-                if minimum is not None and remaining() < minimum:
+            if streamed and current[0] == "groq" and offers_tools and not final:
+                if remaining() < 165:
                     incomplete = True
                     raise _GoFinal(incomplete=True)
             timeout = timeout_for_call(final=final)
@@ -230,6 +329,8 @@ async def run_agent(
                 raise AppError(503, "llm_unavailable", "The AI services are busy. Try again in a minute.")
             steps += 1
             update_metrics()
+            if current[0] == "groq" and "search_web" in offered_names:
+                groq_search_offered = True
             try:
                 result = await chain.call(
                     call_messages,
@@ -277,7 +378,7 @@ async def run_agent(
                 update_metrics()
                 return {
                     "text": text,
-                    "sources": [],
+                    "sources": answer_sources(text),
                     "provider": result.provider,
                     "model": result.model,
                     "used_google": False,
@@ -299,7 +400,10 @@ async def run_agent(
             current = chain.current
             if current is None:
                 raise AppError(503, "not_configured", "No AI service is configured.")
-            available_tools = schemas_for(set(TOOL_NAMES) - disabled)
+            if current[0] == "groq" and pages_read > 0:
+                answer = await final_answer(mark_incomplete=False)
+                break
+            available_tools = available_tool_schemas(current[0])
             if current[0] == "groq" and groq_tool_rounds >= 2:
                 answer = await final_answer(mark_incomplete=False)
                 break
@@ -323,7 +427,7 @@ async def run_agent(
                 incomplete = True
                 if text:
                     text, cut = clean_result(text)
-                    answer = {"text": text, "sources": [], "provider": result.provider,
+                    answer = {"text": text, "sources": answer_sources(text), "provider": result.provider,
                               "model": result.model, "used_google": False, "incomplete": True}
                     break
 
@@ -331,7 +435,7 @@ async def run_agent(
                 if text:
                     text, cut = clean_result(text)
                     incomplete = incomplete or cut
-                    answer = {"text": text, "sources": [], "provider": result.provider,
+                    answer = {"text": text, "sources": answer_sources(text), "provider": result.provider,
                               "model": result.model, "used_google": False, "incomplete": incomplete}
                     break
                 if empty_retry_needed:
@@ -362,14 +466,20 @@ async def run_agent(
                 except (json.JSONDecodeError, TypeError, ValueError):
                     parsed_args = None
                     cache_key = ""
+                event_label = {
+                    "calculate": "Calculating",
+                    "get_current_time": "Getting current time",
+                    "search_web": "Searching the web",
+                    "read_page": "Reading page",
+                }.get(name, "Using tool")
                 await safe_emit("tool", {"id": call_id, "name": name, "state": "running",
-                                          "label": "Calculating" if name == "calculate" else "Getting current time" if name == "get_current_time" else "Using tool"})
+                                          "label": event_label})
                 if cache_key and cache_key in cache:
                     tool_content, outcome_failed = cache[cache_key]
                     counts_as_failure = False
                     await safe_emit("tool", {"id": call_id, "name": name,
                                               "state": "failed" if outcome_failed else "done",
-                                              "label": "Calculating" if name == "calculate" else "Getting current time" if name == "get_current_time" else "Using tool"})
+                                              "label": event_label})
                 elif total_tool_calls >= TOOL_CALL_LIMIT:
                     tool_content = "TOOL_ERROR: tool call limit reached."
                     outcome_failed = False
@@ -378,22 +488,31 @@ async def run_agent(
                     force_final = True
                     await safe_emit("tool", {"id": call_id, "name": name, "state": "failed",
                                               "label": "Tool call limit reached"})
+                elif name == "search_web" and search_calls >= 2:
+                    tool_content = "TOOL_ERROR: web search has reached its limit for this question."
+                    outcome_failed = True
+                    counts_as_failure = False
+                    await safe_emit("tool", {"id": call_id, "name": name, "state": "failed",
+                                              "label": "Search limit reached"})
+                elif name == "read_page" and page_calls >= 4:
+                    tool_content = "TOOL_ERROR: page read limit reached for this question."
+                    outcome_failed = True
+                    counts_as_failure = False
+                    await safe_emit("tool", {"id": call_id, "name": name, "state": "failed",
+                                              "label": "Page read limit reached"})
                 else:
                     total_tool_calls += 1
+                    if name == "search_web":
+                        search_calls += 1
+                    if name == "read_page":
+                        page_calls += 1
                     if name in disabled:
                         from backend.tools.basic import ToolOutcome
                         outcome = ToolOutcome("TOOL_ERROR: this tool is temporarily disabled.", failed=True,
                                               counts_as_failure=False, label="Tool disabled")
                     else:
                         try:
-                            now_dt = dependencies.wall_clock()
-                            outcome = await execute_tool(
-                                tool_name,
-                                arguments_text,
-                                default_timezone=timezone,
-                                now=now_dt,
-                                executor=dependencies.tool_executor,
-                            )
+                            outcome = await execute_tool_call(tool_name, arguments_text, current[0])
                         except Exception as exc:
                             log_exception(logging.getLogger("backend.agent.loop"), exc,
                                           request_id=request_id, event="exception",
@@ -404,6 +523,10 @@ async def run_agent(
                     tool_content = safe_text(outcome.content)
                     outcome_failed = outcome.failed
                     counts_as_failure = outcome.counts_as_failure
+                    if name == "search_web" and not outcome_failed:
+                        successful_search = True
+                    if name == "read_page" and not outcome_failed:
+                        pages_read += 1
                     if name in TOOL_NAMES and name not in tool_names:
                         tool_names.append(name)
                     if counts_as_failure:

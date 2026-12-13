@@ -7,9 +7,41 @@ import json
 from typing import Any, Callable
 from zoneinfo import available_timezones
 
-from backend.tools.basic import TOOL_ERROR, ToolInputError, ToolOutcome, calculate, get_current_time
+from backend.tools.basic import TOOL_ERROR, ToolOutcome, calculate, get_current_time
+from backend.tools.context import ToolContext
+from backend.tools.read_page import read_page
+from backend.tools.search import search_web
 
 TOOL_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_web",
+            "description": "Search the web for recent and factual information.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "minLength": 1, "maxLength": 300},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_page",
+            "description": "Read the main text of a page from a search or supplied by the user.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string", "minLength": 1, "maxLength": 2000}},
+                "required": ["url"],
+                "additionalProperties": False,
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -39,7 +71,7 @@ TOOL_SCHEMAS = [
 ]
 
 TOOL_NAMES = frozenset(schema["function"]["name"] for schema in TOOL_SCHEMAS)
-_NO_FAILURE_COUNT = frozenset({"unknown", "invalid_arguments", "refused", "limit", "cached"})
+_NO_FAILURE_COUNT = frozenset({"unknown", "invalid_arguments", "refused", "limit", "cached", "read_page"})
 TOOL_TIMEOUT_SECONDS = 20
 
 
@@ -80,6 +112,19 @@ def _valid_arguments(name: str, arguments: Any, default_timezone: str) -> dict[s
         if not isinstance(timezone, str) or timezone not in available_timezones():
             return None
         return {"timezone": timezone}
+    if name == "search_web":
+        query = arguments.get("query")
+        max_results = arguments.get("max_results", 5)
+        if (set(arguments) - {"query", "max_results"} or not isinstance(query, str)
+                or not 1 <= len(query) <= 300 or not query.strip()
+                or type(max_results) is not int or not 1 <= max_results <= 8):
+            return None
+        return {"query": query, "max_results": max_results}
+    if name == "read_page":
+        url = arguments.get("url")
+        if set(arguments) != {"url"} or not isinstance(url, str) or not 1 <= len(url) <= 2000:
+            return None
+        return {"url": url}
     return None
 
 
@@ -90,20 +135,26 @@ async def execute_tool(
     default_timezone: str,
     now: dt.datetime,
     executor: Callable[[str, dict[str, Any]], Any] | None = None,
+    context: ToolContext | None = None,
 ) -> ToolOutcome:
     if name not in TOOL_NAMES:
         return ToolOutcome(f"{TOOL_ERROR} unknown tool.", failed=True, counts_as_failure=False, label="Using tool")
+    label = {
+        "calculate": "Calculating",
+        "get_current_time": "Getting current time",
+        "search_web": "Searching the web",
+        "read_page": "Reading page",
+    }[name]
     try:
         parsed = json.loads(raw_arguments)
     except (json.JSONDecodeError, TypeError):
         return ToolOutcome(f"{TOOL_ERROR} invalid tool arguments.", failed=True, counts_as_failure=False,
-                           label="Calculating" if name == "calculate" else "Getting current time")
+                           label=label)
     arguments = _valid_arguments(name, parsed, default_timezone)
-    label = "Calculating" if name == "calculate" else "Getting current time"
     if arguments is None:
         return ToolOutcome(f"{TOOL_ERROR} invalid tool arguments.", failed=True, counts_as_failure=False, label=label)
 
-    async def run() -> str:
+    async def run() -> str | ToolOutcome:
         if executor is not None:
             if inspect.iscoroutinefunction(executor):
                 value = await executor(name, arguments)
@@ -114,7 +165,14 @@ async def execute_tool(
             return str(value)
         if name == "calculate":
             return await asyncio.to_thread(calculate, arguments["expression"])
-        return await asyncio.to_thread(get_current_time, arguments["timezone"], now=now)
+        if name == "get_current_time":
+            return await asyncio.to_thread(get_current_time, arguments["timezone"], now=now)
+        if context is None:
+            return ToolOutcome(f"{TOOL_ERROR} tool context is unavailable.", failed=True,
+                               counts_as_failure=False, label=label)
+        if name == "search_web":
+            return await search_web(arguments["query"], arguments["max_results"], context=context, now=now)
+        return await read_page(arguments["url"], context)
 
     try:
         value = await asyncio.wait_for(run(), timeout=TOOL_TIMEOUT_SECONDS)
@@ -122,6 +180,8 @@ async def execute_tool(
         return ToolOutcome(f"{TOOL_ERROR} tool timed out.", failed=True, counts_as_failure=True, label=label)
     except Exception:
         return ToolOutcome(f"{TOOL_ERROR} tool failed.", failed=True, counts_as_failure=True, label=label)
+    if isinstance(value, ToolOutcome):
+        return value
     failed = value.startswith(TOOL_ERROR)
     return ToolOutcome(value, failed=failed, counts_as_failure=failed and name not in _NO_FAILURE_COUNT,
                        label=label)
