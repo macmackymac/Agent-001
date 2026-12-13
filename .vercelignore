@@ -1,0 +1,10 @@
+# Allowlist: upload only what the backend needs (no Streamlit app, no old requirements.txt).
+/*
+!/vercel.json
+!/backend
+!/personas
+!/pyproject.toml
+!/uv.lock
+!/.python-version
+/backend/tests
+__pycache__
