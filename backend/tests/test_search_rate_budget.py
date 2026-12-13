@@ -39,12 +39,13 @@ class SharedGroqLimit:
     def accept(self, tokens, kind):
         now = self.clock()
         self.entries = [entry for entry in self.entries if now - entry[0] < 60]
-        self.attempted.append((now, tokens, kind))
         used = sum(entry[1] for entry in self.entries)
         if used + tokens <= 8000:
+            self.attempted.append((now, tokens, kind, True))
             self.entries.append((now, tokens, kind))
             self.accepted.append((now, tokens, kind))
             return True, None
+        self.attempted.append((now, tokens, kind, False))
         needed = used + tokens - 8000
         freed = 0
         retry_after = 60.0
@@ -182,6 +183,12 @@ def post_question(app, settings, payload, *, plain=False):
         })
 
 
+def report_budget(label, clock, limiter):
+    print(f"{label}: Groq attempts={[(kind, tokens, accepted) for _, tokens, kind, accepted in limiter.attempted]} "
+          f"accepted={[(kind, tokens) for _, tokens, kind in limiter.accepted]} "
+          f"wait_seconds={clock.sleeps} elapsed={clock.value}")
+
+
 def test_l5_b_gemini_timeout_still_answers_within_240_seconds():
     app, settings, clock, limiter, gemini, groq, searches, payload = make_budget_app(scenario="timeout")
     response = post_question(app, settings, payload)
@@ -191,6 +198,7 @@ def test_l5_b_gemini_timeout_still_answers_within_240_seconds():
     assert "answer" in response.text
     assert clock.sleeps
     assert all(tokens <= 7000 for _, tokens, kind in limiter.accepted if kind != "seed")
+    report_budget("L5(b)", clock, limiter)
 
 
 def test_l5_c_existing_7000_token_usage_expires_while_gemini_times_out():
@@ -201,6 +209,7 @@ def test_l5_c_existing_7000_token_usage_expires_while_gemini_times_out():
     assert clock.value <= 240
     assert response.text.endswith("data: {}\n\n") and "answer" in response.text
     assert limiter.accepted[0][2] == "answer"
+    report_budget("L5(c)", clock, limiter)
 
 
 def test_l5_d_plain_json_finishes_with_at_most_one_final_wait():
@@ -210,6 +219,7 @@ def test_l5_d_plain_json_finishes_with_at_most_one_final_wait():
     assert clock.value <= 100
     assert response.json()["text"]
     assert len(clock.sleeps) <= 1
+    report_budget("L5(d)", clock, limiter)
 
 
 def test_l5_longest_persona_currently_cannot_complete_search_and_page_under_165_second_gate():
@@ -221,9 +231,10 @@ def test_l5_longest_persona_currently_cannot_complete_search_and_page_under_165_
     # This documents the pending persona-size prerequisite: search runs, but
     # the next page-offering Groq call cannot wait and still meet the 165s gate.
     assert len(searches) == 2 and searches[0][1] is False and searches[1][1] is True
-    assert any(kind == "answer" for _, _, kind in limiter.attempted)
+    assert any(kind == "answer" for _, _, kind, _ in limiter.attempted)
     assert not any(item.get("role") == "tool" and "PAGE CONTENT" in str(item.get("content"))
                    for body, _, _ in groq for item in body["messages"])
+    report_budget("L5(a) pending persona size", clock, limiter)
 
 
 def test_l6_gemini_searches_reads_then_fails_and_groq_waits_for_final():
@@ -237,3 +248,4 @@ def test_l6_gemini_searches_reads_then_fails_and_groq_waits_for_final():
     assert len(searches) == 1 and searches[0][1] is True
     assert clock.sleeps
     assert response.text.count("PAGE CONTENT") == 0
+    report_budget("L6", clock, limiter)
