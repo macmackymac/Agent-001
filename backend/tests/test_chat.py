@@ -599,3 +599,62 @@ def test_disconnect_during_llm_tool_or_wait_cancels_work_and_logs_once(phase, st
         assert not any(b"event: done" in event.get("body", b"") for event in sent)
     else:
         assert sent == []
+
+
+@pytest.mark.parametrize("as_source", [True, False])
+def test_r1_read_page_allows_prior_assistant_source_but_not_assistant_text(as_source):
+    import httpx
+    from backend.agent.loop import AgentDependencies
+
+    settings = chat_settings()
+    address = "https://source.example/article"
+    history_item = {"role": "assistant", "content": "Earlier answer"}
+    if as_source:
+        history_item["sources"] = [{"title": "Earlier source", "url": address}]
+    else:
+        history_item["content"] = f"Earlier answer mentioned {address}"
+    chain = FakeChain([
+        result(tool_calls=[tool_call("read_page", {"url": address}, "read-prior-source")]),
+        result("Finished after checking the permitted source."),
+    ])
+    requests = []
+
+    def page_factory(host, ip, port):
+        return httpx.MockTransport(lambda request: requests.append(request) or httpx.Response(
+            200, headers={"content-type": "text/plain; charset=utf-8"},
+            content=b"Readable source text. " * 40, request=request))
+
+    app = app_with_chain(settings, chain_factory=lambda: chain)
+    app.state.agent_dependencies = AgentDependencies(
+        chain_factory=lambda: chain,
+        page_transport_factory=page_factory,
+        dns_resolver=lambda host: ["93.184.216.34"],
+    )
+    with TestClient(app) as client:
+        response = post_chat(client, settings, {"message": "Please read it.",
+            "persona": "personal-research-analyst", "history": [history_item]})
+    tool_result = next(item for item in chain.calls[1][0] if item.get("role") == "tool")
+    assert (len(requests) == 1) is as_source
+    assert ("didn't come from a search or from the user" not in tool_result["content"]) is as_source
+    assert response.status_code == 200 and "Finished after checking" in response.text
+
+
+def test_s3_save_to_inbox_is_unknown_and_tool_names_are_exact():
+    from backend.tools.registry import TOOL_NAMES
+
+    expected_names = {"search_web", "read_page", "calculate", "get_current_time",
+                      "read_recent_emails", "get_calendar_events", "save_to_google_drive"}
+    assert TOOL_NAMES == expected_names
+    settings = chat_settings()
+    chain = FakeChain([
+        result(tool_calls=[tool_call("save_to_inbox", {"title": "Nope", "body": "Nope"}, "save-refusal")]),
+        result("I cannot save this note through a tool."),
+    ])
+    app = app_with_chain(settings, chain_factory=lambda: chain)
+    app.state.github_transport_factory = lambda: pytest.fail("unknown save tool must not call GitHub")
+    with TestClient(app) as client:
+        response = post_chat(client, settings, {"message": "Save this note.",
+            "persona": "personal-research-analyst"})
+    result_message = next(item for item in chain.calls[1][0] if item.get("role") == "tool")
+    assert result_message["content"] == "TOOL_ERROR: unknown tool."
+    assert response.status_code == 200 and "cannot save" in response.text

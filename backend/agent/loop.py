@@ -324,6 +324,10 @@ async def run_agent(
             current = chain.current
             if current is None:
                 raise AppError(503, "not_configured", "No AI service is configured.")
+            if streamed and not final and current[0] == "groq" and call_tools \
+                    and remaining() < 165:
+                incomplete = True
+                raise _GoFinal(incomplete=True)
             if streamed and not final and call_tools and any(
                     item.get("function", {}).get("name") == "search_web" for item in call_tools):
                 if remaining() < (165 if current[0] == "groq" else 110):

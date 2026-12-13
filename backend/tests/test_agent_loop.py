@@ -7,6 +7,7 @@ from backend.agent.loop import AgentDependencies, AgentMetrics, run_agent
 from backend.agent.personas import get_persona
 from backend.errors import AppError
 from backend.llm.chain import ProviderError
+from backend.tools.registry import schemas_for
 from backend.tests.test_chat import FakeChain, chat_settings, result, tool_call
 
 
@@ -132,6 +133,22 @@ def test_time_limit_uses_final_reserve_and_marks_incomplete():
     assert len(chain.calls) == 2
     assert chain.calls[-1][1] is None
     assert answer["incomplete"] is True
+
+
+@pytest.mark.parametrize(("elapsed", "has_tool_schemas"), [(75.1, False), (75.0, True)])
+def test_groq_tool_offer_requires_165_seconds(elapsed, has_tool_schemas):
+    chain = FakeChain([result("Groq answer", provider="groq", model="openai/gpt-oss-120b")],
+                      current=("groq", "openai/gpt-oss-120b"))
+    (answer, _), _, _ = run(chain, clock=FakeClock(elapsed), started_at=0)
+    assert len(chain.calls) == 1
+    call_tools = chain.calls[0][1]
+    assert bool(call_tools) is has_tool_schemas
+    if has_tool_schemas:
+        assert {schema["function"]["name"] for schema in call_tools} == {
+            schema["function"]["name"] for schema in schemas_for()
+        }
+    assert answer["text"] == "Groq answer"
+    assert answer["incomplete"] is (not has_tool_schemas)
 
 
 def test_empty_provider_response_switches_to_groq_without_retrying_empty_text():

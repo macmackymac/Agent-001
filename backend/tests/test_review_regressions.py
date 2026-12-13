@@ -201,15 +201,14 @@ def test_review_tool_work_stops_at_final_reserve():
     assert clock_value[0] < 195
 
 
-def test_review_not_offering_search_does_not_set_incomplete():
-    clock = [100.0]
+def test_review_gemini_hiding_search_does_not_set_incomplete():
+    clock = [140.0]
 
     class FixedClock:
         def __call__(self): return clock[0]
         async def sleep(self, seconds): clock[0] += seconds
 
-    chain = FakeChain([result("Complete", provider="groq", model="openai/gpt-oss-120b")],
-                      current=("groq", "openai/gpt-oss-120b"))
+    chain = FakeChain([result("Complete")])
     async def go():
         return await run_agent(settings=chat_settings(), message="hello", history=[],
             persona=get_persona("personal-research-analyst"), timezone="UTC", request_id="r_inc",
@@ -219,6 +218,8 @@ def test_review_not_offering_search_does_not_set_incomplete():
     answer = asyncio.run(go())
     assert answer["text"] == "Complete"
     assert answer["incomplete"] is False
+    offered_names = {schema["function"]["name"] for schema in chain.calls[0][1]}
+    assert "search_web" not in offered_names
 
 
 def test_review_plain_json_groq_429_then_complete_final_answer_is_not_incomplete():

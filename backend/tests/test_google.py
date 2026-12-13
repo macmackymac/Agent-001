@@ -143,6 +143,26 @@ def test_google_callback_rejects_missing_wrong_reused_state_and_supports_cancel(
     assert reused.headers["location"].endswith("?google=failed")
 
 
+def test_g1_signed_in_callback_without_state_fails_without_exchanging_code():
+    settings = google_settings()
+    app = create_app(settings)
+    exchanges = []
+
+    def token_transport():
+        return httpx.MockTransport(lambda request: exchanges.append(request) or httpx.Response(
+            200, json={"access_token": "fake", "expires_in": 3600, "scope": SCOPES["gmail"]},
+            request=request))
+
+    app.state.google_http_transport_factory = token_transport
+    client = TestClient(app, follow_redirects=False)
+    started = client.get("/api/google/connect", headers=auth_headers(settings))
+    oauth = cookie_value(started, OAUTH_COOKIE)
+    response = client.get("/api/google/callback?code=fake-code",
+                          headers=auth_headers(settings, cookie=f"{OAUTH_COOKIE}={oauth}"))
+    assert response.status_code == 302 and response.headers["location"].endswith("?google=failed")
+    assert exchanges == []
+
+
 def test_oversized_google_cookie_fails_without_exposing_tokens(caplog):
     settings = google_settings()
     app = create_app(settings)
