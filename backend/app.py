@@ -22,6 +22,7 @@ from backend.routes.chat import router as chat_router
 from backend.routes.auth import router as auth_router
 from backend.routes.meta import router as meta_router
 from backend.routes.google import router as google_router
+from backend.routes.notes import router as notes_router
 from backend.settings import Settings
 
 PUBLIC_SESSION_PATHS = {"/api/health", "/api/session", "/api/login", "/api/logout",
@@ -211,6 +212,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(meta_router)
     app.include_router(auth_router)
     app.include_router(google_router)
+    app.include_router(notes_router)
     app.include_router(chat_router)
 
     @app.exception_handler(AppError)

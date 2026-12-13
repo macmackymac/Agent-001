@@ -84,7 +84,8 @@ class Settings:
 
     @property
     def save_to_vault_configured(self) -> bool:
-        return bool(self.appa_inbox_repo and self.appa_inbox_token)
+        owner, separator, repo = self.appa_inbox_repo.partition("/")
+        return bool(separator and owner and repo and "/" not in repo and self.appa_inbox_token)
 
 
 def _positive_int(value: str) -> int:
