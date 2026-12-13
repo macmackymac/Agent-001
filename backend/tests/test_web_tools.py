@@ -345,6 +345,70 @@ def test_short_and_long_page_text_are_reported_and_capped():
     assert "shortened to 12,000 characters" in page_text
 
 
+def test_c5_read_page_stays_available_after_two_unreadable_pages():
+    from backend.tests.test_chat import FakeChain, result, tool_call
+    settings = web_settings()
+    urls = [f"https://source.example/page-{index}" for index in range(3)]
+    replies = [result(tool_calls=[tool_call("read_page", {"url": url}, f"page-{index}")])
+               for index, url in enumerate(urls)]
+    replies.append(result("I could not read the pages."))
+    chain = FakeChain(replies)
+    requested = []
+    def page_factory(host, ip, port):
+        def response(request):
+            requested.append(request.url.path)
+            return httpx.Response(500, text="unreadable fake response", request=request)
+        return httpx.MockTransport(response)
+    app = create_app(settings)
+    app.state.agent_dependencies = AgentDependencies(chain_factory=lambda: chain,
+        dns_resolver=lambda host: ["93.184.216.34"], page_transport_factory=page_factory)
+    from fastapi.testclient import TestClient
+    with TestClient(app) as client:
+        response = client.post("/api/chat", json={"message":"Read " + " ".join(urls)}, headers={
+            "Origin":settings.app_base_url, "Cookie":f"{SESSION_COOKIE}={create_session_cookie(settings)}",
+            "Accept":"application/json"})
+    assert response.status_code == 200
+    assert len(requested) == 3
+    assert all(any(item["function"]["name"] == "read_page" for item in call[1]) for call in chain.calls[:3])
+    assert response.json()["text"] == "I could not read the pages."
+
+
+def test_r7_search_daily_limit_does_not_guess_wait_and_logs_no_search_content(caplog):
+    import io
+    import logging
+    from backend.logging_utils import PrivacyFormatter
+    from backend.tests.test_chat import FakeChain, result, tool_call
+    settings = web_settings()
+    secret_query = "PRIVATE_SEARCH_TERMS_9d13"
+    sleeps = []
+    chain = FakeChain([result(tool_calls=[tool_call("search_web", {"query":secret_query}, "search-limit")]),
+                       result("Continued without search.")])
+    def search_handler(request):
+        return httpx.Response(429, headers={"retry-after":"86400"},
+                              text="PRIVATE_PROVIDER_ERROR_TEXT", request=request)
+    async def sleep(seconds): sleeps.append(seconds)
+    app = create_app(settings)
+    app.state.agent_dependencies = AgentDependencies(chain_factory=lambda: chain, sleep=sleep,
+        search_transport_factory=lambda: httpx.MockTransport(search_handler))
+    output = io.StringIO()
+    handler = logging.StreamHandler(output)
+    handler.setFormatter(PrivacyFormatter())
+    logger = logging.getLogger("backend.request")
+    logger.addHandler(handler)
+    try:
+        from fastapi.testclient import TestClient
+        with TestClient(app) as client:
+            response = client.post("/api/chat", json={"message":"Find recent information."}, headers={
+                "Origin":settings.app_base_url, "Cookie":f"{SESSION_COOKIE}={create_session_cookie(settings)}",
+                "Accept":"application/json"})
+    finally:
+        logger.removeHandler(handler)
+    printed = output.getvalue()
+    assert response.status_code == 200 and response.json()["text"] == "Continued without search."
+    assert sleeps == [] and len(chain.calls) == 2
+    assert secret_query not in printed and "PRIVATE_PROVIDER_ERROR_TEXT" not in printed
+
+
 def test_search_read_answer_route_uses_real_chain_registry_parser_and_sources():
     settings = web_settings()
     llm_requests = []

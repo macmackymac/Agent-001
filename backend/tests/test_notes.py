@@ -205,6 +205,28 @@ def test_save_writes_exact_path_content_message_and_never_sha():
     assert file_bytes == expected
 
 
+def test_r4_chat_source_object_can_be_sent_unchanged_to_draft_and_save():
+    settings = note_settings()
+    returned_source = {"title":"Source page", "url":"https://example.com/research?q=1", "read":True}
+    client = TestClient(create_app(settings))
+    draft = client.post("/api/notes/draft", json={"question":"Question", "answer":"Answer",
+        "sources":[returned_source], "mode":"full"}, headers=note_headers(settings))
+    assert draft.status_code == 200
+    assert draft.json()["sources"] == [{"title":"Source page", "url":returned_source["url"]}]
+
+    requests = []
+    def handler(request):
+        requests.append(request)
+        if request.method == "GET": return httpx.Response(404, request=request)
+        return httpx.Response(201, json={}, request=request)
+    app = github_app(settings, handler)
+    saved = TestClient(app).post("/api/notes", json={"note_id":NOTE_ID, "title":"Title", "body":"Body",
+        "sources":[returned_source]}, headers=note_headers(settings))
+    assert saved.status_code == 200
+    note_bytes = base64.b64decode(json.loads(next(item for item in requests if item.method == "PUT").content)["content"])
+    assert b"- Source page: https://example.com/research?q=1\n" in note_bytes
+
+
 def test_retry_after_timeout_uses_same_note_id_and_backoff():
     settings = note_settings()
     sleeps, puts = [], []

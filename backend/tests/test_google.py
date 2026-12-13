@@ -248,6 +248,38 @@ def test_google_tools_use_metadata_limits_scopes_and_new_files_only():
     assert {schema["function"]["name"] for schema in schemas_for()} == {"search_web", "read_page", "calculate", "get_current_time"}
 
 
+def test_g5_google_tool_limits_and_api_errors_are_safe(caplog):
+    from types import SimpleNamespace
+    from backend.logging_utils import PrivacyFormatter
+    settings = google_settings()
+    tokens = {"access_token":"fake-access", "scopes":list(SCOPES.values())}
+    service = _GoogleFixture()
+    context = ToolContext(settings, "r_googleerr", "UTC", google_tokens=tokens,
+        google_service_factory=lambda api, creds: service)
+    now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+    async def invalid_calls():
+        return [
+            await execute_tool("read_recent_emails", '{"max_results":11}', default_timezone="UTC", now=now, context=context),
+            await execute_tool("get_calendar_events", '{"max_results":21}', default_timezone="UTC", now=now, context=context),
+            await execute_tool("save_to_google_drive", json.dumps({"filename":"x" * 121, "content":"a"}), default_timezone="UTC", now=now, context=context),
+            await execute_tool("save_to_google_drive", json.dumps({"filename":"large.txt", "content":"a" * (200 * 1024 + 1)}), default_timezone="UTC", now=now, context=context),
+        ]
+    invalid = asyncio.run(invalid_calls())
+    assert all(outcome.failed for outcome in invalid)
+    assert not service.calls and not service.created
+
+    class FailedList(_GoogleFixture):
+        def list(self, **kwargs):
+            raise RuntimeError("PRIVATE_GOOGLE_PROVIDER_ERROR")
+    failing_context = ToolContext(settings, "r_googleerr", "UTC", google_tokens=tokens,
+        google_service_factory=lambda api, creds: FailedList())
+    outcome = asyncio.run(execute_tool("read_recent_emails", "{}", default_timezone="UTC", now=now,
+                                       context=failing_context))
+    printed = "\n".join(PrivacyFormatter().format(record) for record in caplog.records)
+    assert outcome.failed and "Google service could not complete" in outcome.content
+    assert "PRIVATE_GOOGLE_PROVIDER_ERROR" not in printed and "fake-access" not in printed
+
+
 def test_google_tool_schemas_follow_granted_scopes_and_concurrent_chats_are_isolated(settings):
     app = create_app(google_settings())
     chains = []
@@ -366,4 +398,6 @@ def test_chat_refreshes_google_before_stream_and_clears_cookie_after_rejected_re
     assert any("appa_google=\"\"" in header for header in rejected.headers.get_list("set-cookie"))
     assert "refresh-secret" not in rejected.text
     assert "event: answer" in rejected.text and rejected.text.endswith("event: done\ndata: {}\n\n")
+    session_only = client.get("/api/session", headers={"Cookie":f"{SESSION_COOKIE}={create_session_cookie(settings)}"})
+    assert session_only.json() == {"signed_in":True, "google_connected":False}
 

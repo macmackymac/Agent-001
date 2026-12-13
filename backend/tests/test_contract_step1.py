@@ -61,6 +61,31 @@ def test_a2_missing_or_short_app_password_and_secret_lock_routes(
         assert protected.json()["error"]["code"] == "not_configured"
 
 
+def test_a2_every_registered_route_is_locked_when_required_app_setting_is_missing(monkeypatch):
+    configured_env(monkeypatch)
+    routes = [
+        ("GET", "/api/health"), ("GET", "/api/session"), ("GET", "/api/options"),
+        ("POST", "/api/login"), ("POST", "/api/logout"), ("POST", "/api/chat"),
+        ("GET", "/api/google/connect"), ("GET", "/api/google/callback"),
+        ("POST", "/api/google/disconnect"), ("POST", "/api/notes/draft"), ("POST", "/api/notes"),
+    ]
+    for setting, value in (("APP_BASE_URL", None), ("APP_PASSWORD", "short"),
+                           ("SESSION_SECRET", "short")):
+        configured_env(monkeypatch)
+        if value is None:
+            monkeypatch.delenv(setting, raising=False)
+        else:
+            monkeypatch.setenv(setting, value)
+        with TestClient(create_app()) as client:
+            for method, path in routes:
+                response = client.request(method, path, json={} if method == "POST" else None)
+                if path == "/api/health":
+                    assert response.status_code == 200
+                else:
+                    assert response.status_code == 503, (setting, path, response.text)
+                    assert response.json()["error"]["code"] == "not_configured"
+
+
 def test_a4_login_and_logout_reject_missing_or_foreign_origin(client):
     for path, body in (
         ("/api/login", {"password": "made-up-test-password"}),
@@ -69,6 +94,16 @@ def test_a4_login_and_logout_reject_missing_or_foreign_origin(client):
         for headers in ({}, {"Origin": "https://foreign.example.test"}):
             response = client.post(path, json=body, headers=headers)
             assert response.status_code == 403
+            assert response.json()["error"]["code"] == "bad_origin"
+
+
+def test_a4_all_post_routes_reject_missing_origin_before_session_or_validation(settings):
+    paths = ("/api/login", "/api/logout", "/api/chat", "/api/google/disconnect",
+             "/api/notes/draft", "/api/notes")
+    with TestClient(create_app(settings)) as client:
+        for path in paths:
+            response = client.post(path, json={})
+            assert response.status_code == 403, (path, response.text)
             assert response.json()["error"]["code"] == "bad_origin"
 
 
