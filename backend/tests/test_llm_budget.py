@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from backend.agent.loop import CLOSING_INSTRUCTION as CLOSING
 from backend.agent.budget import (
     CUT_MARKER,
     QuestionTooLong,
@@ -33,10 +34,6 @@ PERSONA_PATH = (
 MAX_REQUEST_TOKENS = 7000
 RESERVE = 1200
 QUESTION_LIMIT = 8000
-CLOSING = (
-    "Stop using tools now. Answer with the information you already have, "
-    "and state plainly what you could not find out."
-)
 
 
 def seven_tool_schemas():
