@@ -347,6 +347,11 @@ async def run_agent(
     async def call_provider(call_messages: list[dict[str, Any]], *, final: bool,
                             call_tools: list[dict[str, Any]] | None) -> LLMResult:
         nonlocal steps, incomplete, groq_search_offered
+        call_question_index = question_index
+        if chain.current and chain.current[0] == "groq" and (successful_search or pages_read > 0):
+            # Groq followed instructions hidden in web text when the earlier chat contained emails.
+            call_messages = [call_messages[0], *call_messages[question_index:]]
+            call_question_index = 1
         while True:
             current = chain.current
             if current is None:
@@ -382,7 +387,7 @@ async def run_agent(
                 result = await chain.call(
                     call_messages,
                     call_tools,
-                    question_index=question_index,
+                    question_index=call_question_index,
                     timeout=timeout,
                     request_id=request_id,
                 )
@@ -409,7 +414,7 @@ async def run_agent(
                 raise _ProviderSwitched()
 
     async def final_answer(*, mark_incomplete: bool) -> dict[str, Any]:
-        nonlocal incomplete, question_index
+        nonlocal incomplete
         incomplete = incomplete or mark_incomplete
         call_messages = messages + [{"role": "user", "content": CLOSING_INSTRUCTION}]
         final_providers: set[str] = set()
@@ -423,10 +428,6 @@ async def run_agent(
                     raise AppError(503, "llm_unavailable", "The AI services are busy. Try again in a minute.")
                 continue
             final_providers.add(current_name)
-            if current_name == "groq" and pages_read > 0:
-                # Groq followed instructions hidden in a page when the earlier chat contained emails.
-                del call_messages[1:question_index]
-                question_index = 1
             try:
                 result = await call_provider(call_messages, final=True, call_tools=None)
             except _ProviderSwitched:

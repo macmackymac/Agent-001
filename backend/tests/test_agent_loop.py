@@ -364,23 +364,35 @@ def test_gemini_search_110_second_boundary(remaining, monkeypatch):
 @pytest.mark.parametrize("reader, tool, history_kept", [
     ("groq", "read_page", False),
     ("gemini", "read_page", False),
+    ("groq", "search_web", False),
+    ("gemini", "search_web", False),
     ("groq", "calculate", True),
 ])
-def test_groq_final_answer_leaves_out_the_earlier_chat_after_a_page(reader, tool, history_kept):
-    groq = "openai/gpt-oss-120b"
-    models = {"groq": groq, "gemini": "gemini-3.5-flash-lite"}
-    arguments = {"url": "https://example.test/"} if tool == "read_page" else {"expression": "1+1"}
+def test_groq_never_gets_the_earlier_chat_after_web_text(reader, tool, history_kept):
+    models = {"groq": "openai/gpt-oss-120b", "gemini": "gemini-3.5-flash-lite"}
+    arguments = {"read_page": {"url": "https://example.test/"}, "search_web": {"query": "tea", "max_results": 3},
+                 "calculate": {"expression": "1+1"}}[tool]
     replies = [result(tool_calls=[tool_call(tool, arguments, "one")], provider=reader, model=models[reader])]
     if reader == "gemini":
         replies.append(ProviderError("rate_limited", "gemini", models["gemini"], 429))
-    if tool == "calculate":
-        replies.append(result(tool_calls=[tool_call(tool, {"expression": "2+2"}, "two")], provider="groq", model=groq))
-    replies.append(result("Final from Groq", provider="groq", model=groq))
+    if tool != "read_page":
+        # Groq gets one more call that offers tools before its final answer.
+        replies.append(result(tool_calls=[tool_call("calculate", {"expression": "2+2"}, "two")],
+                              provider="groq", model=models["groq"]))
+        if reader == "gemini":
+            replies.append(result(tool_calls=[tool_call("calculate", {"expression": "3+3"}, "three")],
+                                  provider="groq", model=models["groq"]))
+    replies.append(result("Final from Groq", provider="groq", model=models["groq"]))
     chain = FakeChain(replies, current=(reader, models[reader]))
     (answer, _), _, _ = run(chain, executor=lambda name, arguments: "Tool text")
     assert answer["text"] == "Final from Groq"
-    contents = [item["content"] for item in chain.calls[-1][0]]
-    assert ("previous answer" in contents) is history_kept
-    assert contents[chain.calls[-1][2]] == "calculate something"
-    assert "Tool text" in contents
     assert "previous answer" in [item["content"] for item in chain.calls[0][0]]
+    after = chain.calls[2 if reader == "gemini" else 1:]
+    assert any(call[1] for call in after) is (tool != "read_page")
+    for messages, _, question_index, *_ in after:
+        contents = [item["content"] for item in messages]
+        assert messages[0]["role"] == "system"
+        assert ("previous answer" in contents) is history_kept
+        assert ("older" in contents) is history_kept
+        assert contents[question_index] == "calculate something"
+        assert "Tool text" in contents
