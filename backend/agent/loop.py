@@ -409,7 +409,7 @@ async def run_agent(
                 raise _ProviderSwitched()
 
     async def final_answer(*, mark_incomplete: bool) -> dict[str, Any]:
-        nonlocal incomplete
+        nonlocal incomplete, question_index
         incomplete = incomplete or mark_incomplete
         call_messages = messages + [{"role": "user", "content": CLOSING_INSTRUCTION}]
         final_providers: set[str] = set()
@@ -423,6 +423,10 @@ async def run_agent(
                     raise AppError(503, "llm_unavailable", "The AI services are busy. Try again in a minute.")
                 continue
             final_providers.add(current_name)
+            if current_name == "groq" and pages_read > 0:
+                # Groq followed instructions hidden in a page when the earlier chat contained emails.
+                del call_messages[1:question_index]
+                question_index = 1
             try:
                 result = await call_provider(call_messages, final=True, call_tools=None)
             except _ProviderSwitched:
